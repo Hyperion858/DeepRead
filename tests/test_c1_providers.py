@@ -1,0 +1,392 @@
+"""Tests for batch-2 C1' — provider modules, mode routing, filetrans, tokens.
+
+Covers:
+  * Tencent SourceType=0 URL path: request format (Url, no inline Data,
+    ResTextFormat=3, mono), poll-until-settled, file-relative segment parse;
+  * Tencent SourceType=1 inline path still intact (request format only);
+  * TC3 signing: Authorization header structure;
+  * Doubao: both auth generations (X-Api-Key vs App-Key+Access-Key), submit
+    body format, header-status polling (20000001/20000002/20000000), utterance
+    ms -> s conversion, quota-free credential probe;
+  * mode routing fix: "XingChenASR" on a non-DashScope host must NOT go to
+    the DashScope native endpoint; DashScope ASR models still do;
+  * _provider routing for kinds doubao / groq / tencent;
+  * signed media tokens: round trip, persistence, wrong mid/token;
+  * filetrans safety net: envelope violation -> one retry -> drop;
+  * degrade chain: Doubao without a public URL raises (no inline fallback),
+    Doubao with a URL transcribes whole-file, missing tencent URL degrades.
+
+All credentials are FAKE — no network access happens (httpx/`_call` are
+stubbed at module boundaries).
+
+Run:  python -m pytest tests/test_c1_providers.py -v
+  or: python tests/test_c1_providers.py
+"""
+from __future__ import annotations
+
+import base64
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pipeline.doubao_asr as doubao
+import pipeline.media_token as mt
+import pipeline.tencent_asr as tc
+import pipeline.transcribe as tr
+
+
+class _Resp:
+    """Minimal httpx.Response stand-in (headers + json body)."""
+
+    def __init__(self, headers: dict[str, str], body: Any = None,
+                 status_code: int = 200, text: str = ""):
+        self.headers = headers
+        self._body = body
+        self.status_code = status_code
+        self.text = text or (json.dumps(body) if body is not None else "")
+
+    def json(self) -> Any:
+        return self._body
+
+
+# --------------------------------------------------------------------------
+# Tencent: TC3 signing structure
+# --------------------------------------------------------------------------
+
+def test_tencent_sign_request_header_structure():
+    body, headers = tc._sign_request("AKIDfake", "fakekey", "CreateRecTask",
+                                     {"SourceType": 0}, "ap-shanghai")
+    assert headers["Authorization"].startswith("TC3-HMAC-SHA256 Credential=AKIDfake/")
+    assert "SignedHeaders=content-type;host" in headers["Authorization"]
+    assert headers["X-TC-Action"] == "CreateRecTask"
+    assert headers["X-TC-Version"] == tc.VERSION
+    assert headers["X-TC-Region"] == "ap-shanghai"
+    assert headers["Content-Type"].startswith("application/json")
+    assert body == json.dumps({"SourceType": 0}, separators=(",", ":"), ensure_ascii=False)
+
+
+# --------------------------------------------------------------------------
+# Tencent: SourceType=0 URL path
+# --------------------------------------------------------------------------
+
+def test_tencent_transcribe_url_request_format_and_parse(monkeypatch):
+    captured: dict[str, Any] = {}
+
+    def fake_call(secret_id, secret_key, action, payload, region, timeout=60.0):
+        captured.setdefault("actions", []).append(action)
+        if action == "CreateRecTask":
+            captured["payload"] = payload
+            return {"Data": {"TaskId": 4242}}
+        assert action == "DescribeTaskStatus"
+        assert payload == {"TaskId": 4242}
+        return {"Data": {"Status": 2, "ResultDetail": [
+            {"StartMs": 500, "EndMs": 2000, "FinalSentence": "你好世界", "SpeakerId": 0},
+            {"StartMs": 2100, "EndMs": 2600, "FinalSentence": "", "SpeakerId": 0},
+        ]}}
+
+    monkeypatch.setattr(tc, "_call", fake_call)
+    segs = tc.transcribe_url("https://pub.example/media/m1/audio.mp3?token=t&e=1",
+                             secret_id="AKIDfake", secret_key="fakekey",
+                             poll_interval=0.0)
+    # request format: URL source, whole file, punctuation split, mono 16k
+    assert captured["actions"][0] == "CreateRecTask"
+    assert "DescribeTaskStatus" in captured["actions"]
+    p = captured["payload"]
+    assert p["SourceType"] == 0
+    assert p["Url"] == "https://pub.example/media/m1/audio.mp3?token=t&e=1"
+    assert "Data" not in p and "DataLen" not in p
+    assert p["ResTextFormat"] == 3
+    assert p["ChannelNum"] == 1
+    assert p["EngineModelType"] == tc.DEFAULT_ENGINE
+    # file-relative parse: empty sentences dropped, ms -> s
+    assert len(segs) == 1
+    assert segs[0]["start"] == 0.5 and segs[0]["end"] == 2.0
+    assert segs[0]["text"] == "你好世界"
+    assert segs[0]["source"] == "asr"
+
+
+def test_tencent_transcribe_url_rejects_empty_url():
+    import pytest
+    with pytest.raises(RuntimeError, match="音频下载地址"):
+        tc.transcribe_url("", secret_id="a", secret_key="b")
+
+
+def test_tencent_transcribe_native_inline_format(monkeypatch, tmp_path):
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(tc, "_call", lambda *a, **k: (
+        captured.__setitem__("payload", a[3]) or {"Data": {"TaskId": 7}}) if a[2] == "CreateRecTask"
+        else {"Data": {"Status": 3, "ErrorMsg": "boom"}})
+
+    part = tmp_path / "seg.mp3"
+    raw = b"fakeaudio" * 10
+    part.write_bytes(raw)
+    try:
+        tc.transcribe_native(part, "AKIDfake", "fakekey", poll_interval=0.0)
+    except RuntimeError:
+        pass  # poll failure is fine — we only assert the CREATE format
+    p = captured["payload"]
+    assert p["SourceType"] == 1
+    assert p["Data"] == base64.b64encode(raw).decode()
+    assert p["DataLen"] == len(raw)
+    assert p["ResTextFormat"] == 3
+
+
+# --------------------------------------------------------------------------
+# Doubao: auth generations, submit format, header-status polling
+# --------------------------------------------------------------------------
+
+def test_doubao_auth_headers_new_vs_old():
+    new = doubao._auth_headers("", "apikey", "req-1", doubao.RESOURCE_ID)
+    assert new["X-Api-Key"] == "apikey"
+    assert "X-Api-App-Key" not in new and "X-Api-Access-Key" not in new
+    assert new["X-Api-Resource-Id"] == doubao.RESOURCE_ID
+    assert new["X-Api-Request-Id"] == "req-1"
+    assert new["X-Api-Sequence"] == "-1"
+    old = doubao._auth_headers("1300", "accesstoken", "req-2", doubao.RESOURCE_ID)
+    assert old["X-Api-App-Key"] == "1300"
+    assert old["X-Api-Access-Key"] == "accesstoken"
+    assert "X-Api-Key" not in old
+
+
+def test_doubao_transcribe_url_submit_query_parse(monkeypatch):
+    posts: list[dict[str, Any]] = []
+    query_rounds = [
+        _Resp({"X-Api-Status-Code": doubao.STATUS_PROCESSING}, body=None),
+        _Resp({"X-Api-Status-Code": doubao.STATUS_OK}, body={"result": [
+            {"text": "hello world",
+             "utterances": [
+                 {"text": "hello", "start_time": 1000, "end_time": 3000},
+                 {"text": "world", "start_time": 3100, "end_time": 5400},
+             ]},
+        ]}),
+    ]
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        posts.append({"url": url, "headers": headers or {}, "json": json})
+        if url.endswith("/submit"):
+            return _Resp({"X-Api-Status-Code": doubao.STATUS_OK}, body=None)
+        return query_rounds.pop(0)
+
+    monkeypatch.setattr(doubao.httpx, "post", fake_post)
+    segs = doubao.transcribe_url(
+        "https://pub.example/media/m2/audio.mp3?token=tok&e=99",
+        app_id="", api_key="fakekey", poll_interval=0.0)
+    assert segs == [
+        {"start": 1.0, "end": 3.0, "text": "hello", "lang": "", "source": "asr"},
+        {"start": 3.1, "end": 5.4, "text": "world", "lang": "", "source": "asr"},
+    ]
+    submit = posts[0]
+    assert submit["url"] == f"{doubao.BASE}/submit"
+    assert submit["headers"]["X-Api-Key"] == "fakekey"
+    assert submit["json"]["audio"] == {
+        "format": "mp3", "url": "https://pub.example/media/m2/audio.mp3?token=tok&e=99"}
+    assert submit["json"]["request"]["model_name"] == "bigmodel"
+    assert submit["json"]["request"]["show_utterances"] is True
+    assert submit["json"]["request"]["enable_punc"] is True
+    # the task id is OUR request id, reused as X-Api-Request-Id on every query
+    task_id = submit["headers"]["X-Api-Request-Id"]
+    assert posts[1]["url"] == f"{doubao.BASE}/query"
+    assert posts[1]["headers"]["X-Api-Request-Id"] == task_id
+    assert posts[1]["json"] == {}
+
+
+def test_doubao_transcribe_url_failure_status_raises(monkeypatch):
+    def fake_post(url, headers=None, json=None, timeout=None):
+        if url.endswith("/submit"):
+            return _Resp({"X-Api-Status-Code": doubao.STATUS_OK}, body=None)
+        return _Resp({"X-Api-Status-Code": "45000001"}, body=None, text="bad request")
+
+    monkeypatch.setattr(doubao.httpx, "post", fake_post)
+    try:
+        doubao.transcribe_url("https://x/a.mp3", api_key="k", poll_interval=0.0)
+        assert False, "expected RuntimeError"
+    except RuntimeError as exc:
+        assert "45000001" in str(exc)
+
+
+def test_doubao_test_connection_probes_without_quota(monkeypatch):
+    # 45000001 (parameter error) means the signature verified — credentials ok
+    monkeypatch.setattr(doubao.httpx, "post", lambda *a, **k: _Resp(
+        {"X-Api-Status-Code": doubao.STATUS_BAD_REQUEST}, body=None))
+    ok, detail = doubao.test_connection("", "fakekey")
+    assert ok and "凭证有效" in detail
+    # HTTP 401 -> bad credentials
+    monkeypatch.setattr(doubao.httpx, "post", lambda *a, **k: _Resp(
+        {}, body=None, status_code=401))
+    ok, detail = doubao.test_connection("", "fakekey")
+    assert not ok
+
+
+# --------------------------------------------------------------------------
+# Mode routing (XingChen must not hit the DashScope native endpoint)
+# --------------------------------------------------------------------------
+
+def test_native_routing_requires_dashscope_host():
+    # "XingChenASR" contains the "asr" substring but lives on SiliconFlow:
+    # routing it to DashScope's native endpoint is exactly the bug this fixes
+    assert tr.is_native_asr_model("XingChenASR-V3.2", "https://api.siliconflow.cn/v1") is False
+    assert tr.mode_for_model("XingChenASR-V3.2", "https://api.siliconflow.cn/v1") == "api"
+    # DashScope ASR models keep the native path (word timestamps)
+    assert tr.is_native_asr_model(
+        "qwen-audio-3.0-asr-flash", "https://dashscope.aliyuncs.com/compatible-mode/v1") is True
+    assert tr.mode_for_model(
+        "qwen3-asr-flash", "https://dashscope.aliyuncs.com/api/v1") == "native"
+    assert tr.mode_for_model(
+        "fun-asr-2p", "https://dashscope.aliyuncs.com/compatible-mode/v1") == "native"
+    # realtime needs a WebSocket session, omni is chat-style
+    assert tr.mode_for_model("paraformer-realtime", "https://dashscope.aliyuncs.com") != "native"
+    assert tr.mode_for_model("qwen3-omni-flash", "https://dashscope.aliyuncs.com/compatible-mode/v1") == "chat"
+    assert tr.mode_for_model("whisper-large-v3", "https://api.groq.com/openai/v1") == "api"
+
+
+def test_provider_routes_by_kind():
+    doubao_cfg = {"providers": [{"id": "d1", "kind": "doubao", "api_key": "k", "app_id": "a"}],
+                  "asr_provider": "d1", "asr_model": "anything"}
+    prov = tr._provider(doubao_cfg)
+    assert prov["mode"] == "doubao" and prov["app_id"] == "a"
+
+    groq_cfg = {"providers": [{"id": "g1", "kind": "groq", "api_key": "k", "base_url": ""}],
+                "asr_provider": "g1", "asr_model": "whisper-large-v3"}
+    prov = tr._provider(groq_cfg)
+    assert prov["mode"] == "api"
+    assert prov["base_url"] == "https://api.groq.com/openai/v1"
+
+    tc_cfg = {"providers": [{"id": "t1", "kind": "tencent", "secret_id": "sid", "secret_key": "sk"}],
+              "asr_provider": "t1", "asr_model": "x"}
+    assert tr._provider(tc_cfg)["mode"] == "tencent"
+
+
+# --------------------------------------------------------------------------
+# Signed media tokens
+# --------------------------------------------------------------------------
+
+def test_media_token_round_trip_and_persistence(tmp_path):
+    f = tmp_path / "secret.key"
+    secret1 = mt.load_or_create_secret(f)
+    assert f.exists() and len(secret1) >= 32
+    assert mt.load_or_create_secret(f) == secret1          # stable across restarts
+    exp = int(time.time()) + 3600
+    tok = mt.make_media_token(secret1, "m1", exp)
+    assert mt.verify_media_token(secret1, "m1", tok, exp)
+    assert not mt.verify_media_token(secret1, "m2", tok, exp)   # wrong material
+    assert not mt.verify_media_token(secret1, "m1", "deadbeef", exp)
+    assert not mt.verify_media_token(secret1, "m1", "", exp)
+    # a truncated/foreign secret must not validate the token
+    assert not mt.verify_media_token(b"x" * 32, "m1", tok, exp)
+
+
+# --------------------------------------------------------------------------
+# Whole-file path: envelope safety net + degrade chain
+# --------------------------------------------------------------------------
+
+def _prov(mode: str, **extra: Any) -> dict[str, Any]:
+    base = {"mode": mode, "model": "x", "provider_id": "p1",
+            "base_url": "", "api_key": "", "secret_id": "sid", "secret_key": "sk",
+            "app_id": "", "region": "ap-guangzhou", "engine": ""}
+    base.update(extra)
+    return base
+
+
+def test_whole_file_envelope_violation_retry_then_keep(monkeypatch):
+    calls = {"n": 0}
+
+    def fake_url(audio_url, secret_id="", secret_key="", **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return [{"start": 1.0, "end": 5.0, "text": "ok", "lang": "", "source": "asr"},
+                    {"start": 500.0, "end": 520.0, "text": "bogus", "lang": "", "source": "asr"}]
+        return [{"start": 1.0, "end": 5.0, "text": "ok", "lang": "", "source": "asr"},
+                {"start": 6.0, "end": 9.0, "text": "fine now", "lang": "", "source": "asr"}]
+
+    monkeypatch.setattr(tc, "transcribe_url", fake_url)
+    monkeypatch.setattr(tr, "probe_duration", lambda p: 100.0)
+    segs = tr._transcribe_whole_file(_prov("tencent"), "x", Path("media.mp4"), "https://u")
+    assert calls["n"] == 2                      # one retry happened
+    assert [s["text"] for s in segs] == ["ok", "fine now"]
+    assert all(0 <= s["start"] <= s["end"] <= 101.0 for s in segs)
+
+
+def test_whole_file_envelope_persistent_violation_drops(monkeypatch):
+    def fake_url(audio_url, secret_id="", secret_key="", **kw):
+        return [{"start": 1.0, "end": 5.0, "text": "ok", "lang": "", "source": "asr"},
+                {"start": 500.0, "end": 520.0, "text": "bogus", "lang": "", "source": "asr"}]
+
+    monkeypatch.setattr(tc, "transcribe_url", fake_url)
+    monkeypatch.setattr(tr, "probe_duration", lambda p: 100.0)
+    segs = tr._transcribe_whole_file(_prov("tencent"), "x", Path("media.mp4"), "https://u")
+    assert [s["text"] for s in segs] == ["ok"]  # offender dropped, never passed on
+
+
+def test_doubao_without_public_url_raises_loudly():
+    # Doubao has NO inline channel: without a URL there is no fallback
+    cfg = {"providers": [{"id": "d1", "kind": "doubao", "api_key": "AK"}],
+           "asr_provider": "d1", "asr_mode": "segmented"}
+    try:
+        tr.transcribe(Path("media.mp4"), cfg, Path("."), audio_url="")
+        assert False, "expected RuntimeError"
+    except RuntimeError as exc:
+        assert "公网回调域名" in str(exc)
+
+
+def test_doubao_whole_file_via_transcribe(monkeypatch, tmp_path):
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(tr, "probe_duration", lambda p: 100.0)
+
+    def fake_doubao_url(audio_url, app_id="", api_key="", **kw):
+        seen["url"] = audio_url
+        seen["app_id"] = app_id
+        seen["api_key"] = api_key
+        return [{"start": 0.0, "end": 2.0, "text": "hey", "lang": "", "source": "asr"}]
+
+    monkeypatch.setattr(doubao, "transcribe_url", fake_doubao_url)
+    cfg = {"providers": [{"id": "d1", "kind": "doubao", "api_key": "AK", "app_id": "APP"}],
+           "asr_provider": "d1", "asr_model": "bigmodel", "asr_mode": "segmented"}
+    segs = tr.transcribe(Path("media.mp4"), cfg, tmp_path, audio_url="https://u/a.mp3")
+    assert seen == {"url": "https://u/a.mp3", "app_id": "APP", "api_key": "AK"}
+    assert segs[0]["text"] == "hey" and segs[0]["start"] == 0.0
+
+
+def test_tencent_filetrans_without_url_degrades_to_segmented(monkeypatch, tmp_path):
+    """filetrans + no audio_url -> log + fall through to the segmented path.
+
+    We assert the degrade by stubbing the first segmented-stage step
+    (extract_audio) to raise PipelineCancelled: reaching it proves the
+    whole-file engine was NEVER called and the segmented path was entered.
+    """
+    engine_calls = {"n": 0}
+
+    def fake_url(*a, **kw):
+        engine_calls["n"] += 1
+        return []
+
+    monkeypatch.setattr(tc, "transcribe_url", fake_url)
+
+    def boom(*a, **kw):
+        raise tr.PipelineCancelled()    # signal: we reached the segmented path
+
+    monkeypatch.setattr(tr, "extract_audio", boom)
+    cfg = {"providers": [{"id": "t1", "kind": "tencent", "secret_id": "sid",
+                          "secret_key": "sk", "region": "r", "engine": ""}],
+           "asr_provider": "t1", "asr_model": "x", "asr_mode": "filetrans"}
+    try:
+        tr.transcribe(Path("media.mp4"), cfg, tmp_path, audio_url="")
+        assert False, "expected PipelineCancelled from the segmented path"
+    except tr.PipelineCancelled:
+        pass
+    assert engine_calls["n"] == 0               # whole-file engine untouched
+
+
+if __name__ == "__main__":
+    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    failed = 0
+    for fn in fns:
+        try:
+            fn()
+            print(f"  ok  {fn.__name__}")
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            print(f"FAIL  {fn.__name__}: {exc}")
+    print(f"{len(fns) - failed}/{len(fns)} passed")
+    sys.exit(1 if failed else 0)

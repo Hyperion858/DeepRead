@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import threading
 import time
 import uuid
@@ -97,6 +98,12 @@ _ADMIN_PREFIXES = ("/api/config", "/api/backups", "/api/logs", "/api/admin")
 async def auth_guard(request: Request, call_next):
     path = request.url.path
     if path in _PUBLIC_PATHS or path.startswith(_PUBLIC_PREFIXES):
+        return await call_next(request)
+    # Signed media URLs (for ASR engines to download audio in filetrans mode):
+    # the HMAC token IS the credential — there is no session cookie on an
+    # external request through Tailscale Funnel. Token validity is checked
+    # inside the handler.
+    if path.startswith("/media/") and path.endswith("/audio.mp3"):
         return await call_next(request)
     token = request.cookies.get(auth.COOKIE_NAME, "")
     user = db.session_user(auth._token_hash(token)) if token else None
@@ -399,9 +406,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "ocr_bottom_crop": 0.22,      # fraction of frame height kept for captions (bottom strip)
     "asr_workers": 4,             # concurrent ASR segment transcriptions
     "translate_workers": 3,       # concurrent translation batches
-    # fusion baseline: which channel's text wins when channels disagree
-    # ("asr" | "ocr" | "embedded") — settable per-generate in the dialog
-    "align_base": "asr",
+    # ASR 提交方式: "segmented" 本地切段直传（兜底模式，默认）；
+    # "filetrans" 整段 URL 交给云厂商录音文件识别（需厂商可回源下载）
+    "asr_mode": "segmented",
+    # 公网回调域名（如 Tailscale Funnel 地址）— filetrans 模式下厂商从这里
+    # 下载音频（带签名临时 token，无需登录态）
+    "public_base_url": "",
     # backup settings
     "backup_enabled": True,
     "backup_time": "04:00",   # local time HH:MM
@@ -474,14 +484,46 @@ def save_config(cfg: dict[str, Any]) -> None:
 
 
 def get_provider_cfg(cfg: dict[str, Any], group: str) -> dict[str, Any]:
-    """Resolve {base_url, api_key} for a role ('asr'/'chat')."""
+    """Resolve connection settings for a role ('asr'/'chat').
+
+    Besides {base_url, api_key} this carries the provider kind and its
+    signed-credential fields, so callers (e.g. the generate guards) can
+    validate tencent / doubao providers that have no base_url at all.
+    """
     pid = cfg.get(f"{group}_provider")
     prov = next((p for p in cfg.get("providers", []) if p.get("id") == pid), None)
     if prov is None and cfg.get("providers"):
         prov = cfg["providers"][0]
     if prov is None:
-        return {"base_url": "", "api_key": ""}
-    return {"base_url": prov.get("base_url", ""), "api_key": prov.get("api_key", "")}
+        return {"base_url": "", "api_key": "", "kind": "openai"}
+    return {
+        "base_url": prov.get("base_url", ""),
+        "api_key": prov.get("api_key", ""),
+        "kind": prov.get("kind") or "openai",
+        "secret_id": prov.get("secret_id", ""),
+        "secret_key": prov.get("secret_key", ""),
+        "app_id": prov.get("app_id", ""),
+        "region": prov.get("region", "ap-guangzhou"),
+        "engine": prov.get("engine", ""),
+    }
+
+
+def _ensure_asr_provider_ready(cfg: dict[str, Any]) -> None:
+    """Generation guard: the resolved ASR provider must have usable credentials.
+
+    tencent needs SecretId/SecretKey, doubao needs an API Key, everything
+    else speaks the OpenAI-compatible path and needs a base_url.
+    """
+    ap = get_provider_cfg(cfg, "asr")
+    kind = ap.get("kind") or "openai"
+    if kind == "tencent":
+        if not (ap.get("secret_id") and ap.get("secret_key")):
+            raise HTTPException(400, "转写 provider 未配置（腾讯云需 SecretId / SecretKey）")
+    elif kind == "doubao":
+        if not ap.get("api_key"):
+            raise HTTPException(400, "转写 provider 未配置（豆包需 API Key）")
+    elif not ap.get("base_url"):
+        raise HTTPException(400, "转写 provider 未配置")
 
 
 def mask_key(key: str) -> str:
@@ -667,11 +709,6 @@ def _cleanup_course_intermediates(cid: str) -> None:
         shutil.rmtree(course_dir(cid) / name, ignore_errors=True)
 
 
-def cfg_default_align_base() -> str:
-    """Saved fusion baseline from config, defaulting to asr."""
-    return load_config().get("align_base") or "asr"
-
-
 def set_stage(cid: str, stage: str, detail: str = "", progress: float | None = None) -> None:
     # serialize the read-modify-write on status.json: worker threads emit
     # progress callbacks concurrently and a torn update used to lose fields
@@ -701,8 +738,7 @@ def set_stage(cid: str, stage: str, detail: str = "", progress: float | None = N
     })
 
 
-def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = None,
-                 align_base: str = "asr") -> None:
+def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = None) -> None:
     """Background pipeline with a hard watchdog: if it hasn't finished in
     timeout_sec, mark the course errored so a hung API call can't stall forever.
 
@@ -777,6 +813,28 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
 
             # 2. ASR first: the transcript is the timeline backbone, and the
             # OCR sampling below is guided by where speech actually is
+            # filetrans / Doubao need the engine to fetch the audio itself:
+            # build a signed, expiring media URL against the configured
+            # public host (token IS the credential — no session involved)
+            audio_url = ""
+            _ap = get_provider_cfg(cfg, "asr")
+            _needs_url = (_ap.get("kind") == "doubao") or (
+                _ap.get("kind") == "tencent"
+                and str(cfg.get("asr_mode") or "segmented").strip().lower() == "filetrans")
+            if "asr" in channels and _needs_url:
+                _mid = str(meta.get("material_id") or "")
+                _pub = str(cfg.get("public_base_url") or "").strip().rstrip("/")
+                if _mid and _pub:
+                    _exp = int(time.time()) + 3600
+                    audio_url = (f"{_pub}/media/{_mid}/audio.mp3"
+                                 f"?token={_media_token(_mid, _exp)}&e={_exp}")
+                elif _ap.get("kind") == "doubao":
+                    raise RuntimeError(
+                        "豆包录音文件识别需要公网回调域名：请在「转写设置」页配置"
+                        "公网回调域名（如 Tailscale Funnel 地址）")
+                else:
+                    log_event("pipeline", "filetrans 模式未配置公网回调域名，将降级切段兜底",
+                              course_id=cid, level="warn")
             if "asr" in channels:
                 step += 1
                 set_stage(cid, "transcribing", "调用转写 API 中…", 0.15)
@@ -787,6 +845,7 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
                     progress_cb=lambda p, msg: set_stage(cid, "transcribing", msg, 0.15 + 0.55 * p),
                     should_cancel=lambda: bool(job and job.cancelled),
                     workers=max(1, int(cfg.get("asr_workers") or 4)),
+                    audio_url=audio_url,
                 )
 
             # 3. OCR burned-in subtitles (video only) — ASR-guided sampling:
@@ -814,7 +873,7 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
             log_event("runtime", f"通道结果：内嵌字幕 {len(embedded_lines)} 条 / OCR {len(ocr_lines)} 条 / ASR {len(asr_segments)} 段",
                       course_id=cid)
             set_stage(cid, "aligning", f"融合 {len(caption_lines)} 条字幕 + {len(asr_segments)} 段转写…", 0.9)
-            segments = align(asr_segments, caption_lines, align_base=align_base, cfg=cfg)
+            segments = align(asr_segments, caption_lines, cfg=cfg)
 
             # final timeline guard: the fused segments must sit on the real
             # media clock. Never trust sum-of-durations here — overlapping
@@ -837,7 +896,6 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
                     write_json(cdir / "gate_debug.json", {
                         "reason": gate_reason,
                         "media_duration": media_dur,
-                        "align_base": align_base,
                         "channels": sorted(channels),
                         "fused": segments,
                         "channel_inputs": {
@@ -907,28 +965,40 @@ async def put_config(request: Request):
         incoming = []
         for p in body["providers"]:
             pid = p.get("id") or uuid.uuid4().hex[:8]
+            kind = p.get("kind") or "openai"
+            prev = stored.get(pid, {})
             key = p.get("api_key", "")
             # masked or empty key -> keep the stored one
             if "*" in key or not key:
-                key = stored.get(pid, {}).get("api_key", "")
-            entry = {
+                key = prev.get("api_key", "")
+            entry: dict[str, Any] = {
                 "id": pid,
                 "name": p.get("name", "未命名"),
                 "base_url": p.get("base_url", ""),
                 "api_key": key,
             }
-            # Tencent-style providers carry signed-credential fields instead of
-            # a bearer token; preserve them (and keep stored secrets when the
-            # UI sends back a masked/blank value).
-            if (p.get("kind") or "openai") == "tencent":
-                prev = stored.get(pid, {})
+            # Signed-credential kinds carry dedicated fields instead of a
+            # bearer base_url; keep stored secrets when the UI sends back a
+            # masked/blank value.
+            if kind == "tencent":
                 entry["kind"] = "tencent"
+                entry["base_url"] = ""
                 for f in ("secret_id", "app_id", "region", "engine"):
                     entry[f] = p.get(f) or prev.get(f, "")
                 sk = p.get("secret_key", "")
                 if "*" in sk or not sk:
                     sk = prev.get("secret_key", "")
                 entry["secret_key"] = sk
+            elif kind == "doubao":
+                entry["kind"] = "doubao"
+                entry["base_url"] = ""      # endpoint is fixed in doubao_asr
+                entry["app_id"] = p.get("app_id") or prev.get("app_id", "")
+            elif kind == "groq":
+                # Groq is OpenAI-compatible; keep the kind so the UI card and
+                # the default base_url survive round-trips
+                entry["kind"] = "groq"
+                entry["base_url"] = p.get("base_url") or prev.get("base_url") \
+                    or "https://api.groq.com/openai/v1"
             else:
                 entry["kind"] = "openai"
             incoming.append(entry)
@@ -939,7 +1009,8 @@ async def put_config(request: Request):
         if cfg.get("chat_provider") not in live_ids:
             cfg["chat_provider"] = incoming[-1]["id"] if incoming else ""
     for k in ("asr_provider", "chat_provider", "vision_provider", "asr_model", "chat_model", "vision_model",
-              "chat_models", "asr_models", "vision_models", "global_models", "align_base",
+              "chat_models", "asr_models", "vision_models", "global_models",
+              "asr_mode", "public_base_url",
               "asr_engine",
               "ocr_workers", "ocr_interval", "ocr_bottom_crop", "asr_workers", "translate_workers",
               "backup_enabled", "backup_time", "backup_keep", "backup_include_media"):
@@ -1083,6 +1154,17 @@ async def test_provider(request: Request):
         ok, detail = await asyncio.to_thread(tencent_asr.test_connection, sid, sk, region)
         return {"ok": ok, "count": 0, "detail": detail}
 
+    # Doubao: verify via a quota-free parameter-error probe (see doubao_asr)
+    if (body.get("kind") or "") == "doubao":
+        from pipeline import doubao_asr
+        stored = next((p for p in load_config().get("providers", []) if p.get("id") == pid), None) or {}
+        ak = (body.get("api_key") or "").strip()
+        if "*" in ak or not ak:
+            ak = stored.get("api_key", "")
+        app_id = (body.get("app_id") or "").strip() or stored.get("app_id", "")
+        ok, detail = await asyncio.to_thread(doubao_asr.test_connection, app_id, ak)
+        return {"ok": ok, "count": 0, "detail": detail}
+
     if not base:
         return {"ok": False, "detail": "请填写 Base URL"}
     # masked / empty key -> fall back to the stored key for this provider
@@ -1156,7 +1238,7 @@ async def test_model(request: Request):
         return base64.b64encode(buf.getvalue()).decode()
 
     from pipeline.transcribe import _native_url, mode_for_model
-    asr_mode = mode_for_model(model)
+    asr_mode = mode_for_model(model, base)
 
     t0 = _time.time()
     ok, detail = False, ""
@@ -1430,7 +1512,6 @@ def material_payload(mat: dict[str, Any]) -> dict[str, Any]:
         "created_at": mat.get("created_at", ""),
         "note": mat.get("note", ""),
         "last_channels": mat.get("last_channels", []),
-        "last_align_base": mat.get("last_align_base", ""),
     }
 
 
@@ -1653,17 +1734,6 @@ async def material_generate(mid: str, request: Request):
             raise HTTPException(400, "channels 无效，至少选择一个：embedded / ocr / asr")
     else:
         channels = valid
-    # fusion baseline: which channel's text wins on disagreement. Per-request
-    # value, else the saved default. When it isn't among the selected
-    # channels, fall back in embedded -> asr -> ocr order.
-    align_base = body.get("align_base")
-    if align_base not in valid:
-        align_base = str(cfg_default_align_base())
-    if align_base not in channels:
-        for pref in ("embedded", "asr", "ocr"):
-            if pref in channels:
-                align_base = pref
-                break
     if "ocr" in channels or "embedded" in channels:
         kind = (read_json(material_dir(mid) / "material.json", {}) or {}).get("kind", "video")
         if kind != "video" and channels != {"asr"}:
@@ -1697,12 +1767,10 @@ async def material_generate(mid: str, request: Request):
     cfg = load_config()
     if not cfg.get("providers"):
         raise HTTPException(400, "请先在模型配置页配置 API")
-    if "asr" in channels and not get_provider_cfg(cfg, "asr").get("base_url"):
-        raise HTTPException(400, "转写 provider 未配置")
+    if "asr" in channels:
+        _ensure_asr_provider_ready(cfg)
     if not get_provider_cfg(cfg, "chat").get("base_url"):
         raise HTTPException(400, "Chat provider 未配置")
-    if align_base not in channels:   # re-check after audio narrowing
-        align_base = sorted(channels)[0]
 
     cid = new_course_id()
     cdir = course_dir(cid)
@@ -1716,7 +1784,6 @@ async def material_generate(mid: str, request: Request):
         "media_path": str(media),   # course points INTO the material storage
         "source_url": mat.get("source_url", ""),
         "channels": sorted(channels),
-        "align_base": align_base,
         "created_at": datetime.now(timezone.utc).isoformat(),
     })
     write_json(cdir / "status.json", {"stage": "uploaded", "detail": "已创建，等待生成", "progress": 0})
@@ -1728,14 +1795,13 @@ async def material_generate(mid: str, request: Request):
             db.grant_course(cid, admin_user["id"])
     mat["course_id"] = cid
     mat["last_channels"] = sorted(channels)   # remember for next time
-    mat["last_align_base"] = align_base
     write_json(mdir / "material.json", mat)
     JOBS[cid] = JobState(stage_lock=mid)
     tmo = 7200
     threading.Thread(target=run_pipeline, args=(cid,),
-                     kwargs={"channels": channels, "align_base": align_base, "timeout_sec": tmo},
+                     kwargs={"channels": channels, "timeout_sec": tmo},
                      daemon=True).start()
-    log_event("action", f"生成课程（通道: {', '.join(sorted(channels))}, 基准: {align_base}）", course_id=cid)
+    log_event("action", f"生成课程（通道: {', '.join(sorted(channels))}）", course_id=cid)
     return {"id": cid, "title": mat.get("title")}
 
 
@@ -1751,6 +1817,80 @@ def media_material_file(mid: str, request: Request):
     if not media:
         raise HTTPException(404, "媒体文件不存在")
     return _stream_media(media, request)
+
+
+# ------------------------------------------------- signed public media access
+#
+# filetrans mode hands the whole recording to the ASR engine by URL, so the
+# audio must be reachable from the public internet (Tailscale Funnel etc.)
+# WITHOUT a login session. Each material gets a short-lived HMAC token over
+# "<mid>:<expiry>" signed with a server-persistent secret (see
+# pipeline.media_token); the token in the query string IS the credential.
+
+from pipeline.media_token import load_or_create_secret, make_media_token, verify_media_token  # noqa: E402
+
+_SECRET_FILE = DATA_DIR / "secret.key"
+_media_secret_cache: bytes | None = None
+
+
+def _media_secret() -> bytes:
+    global _media_secret_cache
+    if _media_secret_cache is None:
+        _media_secret_cache = load_or_create_secret(_SECRET_FILE)
+    return _media_secret_cache
+
+
+def _media_token(mid: str, exp: int) -> str:
+    return make_media_token(_media_secret(), mid, exp)
+
+
+def _verify_media_token(mid: str, token: str, exp: int) -> bool:
+    return verify_media_token(_media_secret(), mid, token, exp)
+
+
+def _ensure_material_mp3(mid: str, media: Path) -> Path:
+    """A compressed mono mp3 per material, cached in the material dir.
+
+    filetrans engines accept large files, but a 48k mono mp3 keeps their
+    download fast and stays inside every provider's per-file cap. Re-extracted
+    when missing or when the source media is newer (re-upload / re-download).
+    """
+    mdir = material_dir(mid)
+    mp3 = mdir / "audio_public.mp3"
+    if mp3.exists() and mp3.stat().st_mtime >= media.stat().st_mtime:
+        return mp3
+    r = subprocess.run(
+        ["ffmpeg", "-y", "-i", str(media), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", str(mp3)],
+        capture_output=True, timeout=1800,
+    )
+    if r.returncode != 0 or not mp3.exists():
+        raise HTTPException(500, "公网音频提取失败: " + r.stderr.decode(errors="replace")[-300:])
+    return mp3
+
+
+@app.get("/media/{mid}/audio.mp3")
+def media_audio_signed(mid: str, request: Request, token: str = "", e: int = 0):
+    """Serve a material's audio for ASR filetrans, authorized ONLY by token.
+
+    GET /media/{mid}/audio.mp3?token=<hmac>&e=<unix-exp>
+    Token validity: 1 hour (issued by run_pipeline right before submission).
+    Expired, unsigned, or mismatched tokens are rejected loudly — this route
+    bypasses the session middleware, so the check here is the only gate.
+    """
+    if not e or e < int(time.time()):
+        raise HTTPException(403, "媒体签名已过期")
+    if not _verify_media_token(mid, token, e):
+        raise HTTPException(403, "媒体签名无效")
+    mdir = material_dir(mid)
+    if not mdir.exists():
+        raise HTTPException(404, "素材不存在")
+    mat = read_json(mdir / "material.json", {}) or {}
+    media = find_media_file(mat)
+    if not media:
+        raise HTTPException(404, "媒体文件不存在")
+    mp3 = _ensure_material_mp3(mid, media)
+    log_event("material", "签名音频被下载（filetrans 回源）", detail=mid)
+    return _stream_media(mp3, request)
 
 
 # ---------------------------------------------------------------- API: logs
@@ -2064,8 +2204,8 @@ async def generate(cid: str, request: Request):
     cfg = load_config()
     if not cfg.get("providers"):
         raise HTTPException(400, "请先在设置页配置 API")
-    if not get_provider_cfg(cfg, "asr").get("base_url"):
-        raise HTTPException(400, "转写 provider 未配置")
+    if "asr" in channels:
+        _ensure_asr_provider_ready(cfg)
     if not get_provider_cfg(cfg, "chat").get("base_url"):
         raise HTTPException(400, "Chat provider 未配置")
     body = {}
@@ -2088,20 +2228,6 @@ async def generate(cid: str, request: Request):
             channels = set(mat.get("last_channels") or [])
         if not channels:
             channels = valid
-    # baseline: request override > course setting > material's last > config default;
-    # when that channel isn't among the selected ones, fall back in
-    # embedded -> asr -> ocr order (embedded is absent in many douyin videos)
-    align_base = body.get("align_base") or meta.get("align_base") or ""
-    if not align_base and meta.get("material_id"):
-        mat = read_json(material_dir(meta["material_id"]) / "material.json", {}) or {}
-        align_base = mat.get("last_align_base") or ""
-    if not align_base:
-        align_base = str(cfg.get("align_base") or "")
-    if align_base not in channels:
-        for pref in ("embedded", "asr", "ocr"):
-            if pref in channels:
-                align_base = pref
-                break
     if cid not in JOBS:
         # a fresh generate is explicit new intent: clear a stale cancelled /
         # interrupted status (incl. the zombie left by a container restart)
@@ -2112,9 +2238,9 @@ async def generate(cid: str, request: Request):
         JOBS[cid] = JobState()
         tmo = 7200
         threading.Thread(target=run_pipeline, args=(cid,),
-                         kwargs={"channels": channels, "align_base": align_base, "timeout_sec": tmo},
+                         kwargs={"channels": channels, "timeout_sec": tmo},
                          daemon=True).start()
-        log_event("action", f"重新生成课程（通道: {', '.join(sorted(channels))}, 基准: {align_base}）", course_id=cid)
+        log_event("action", f"重新生成课程（通道: {', '.join(sorted(channels))}）", course_id=cid)
     return {"ok": True}
 
 
@@ -2290,7 +2416,13 @@ async def post_progress(cid: str, request: Request):
 
 def _stream_media(media_path: Path, request: Request):
     size = media_path.stat().st_size
-    content_type = "video/mp4" if media_path.suffix == ".mp4" else "application/octet-stream"
+    suffix = media_path.suffix.lower()
+    if suffix == ".mp4":
+        content_type = "video/mp4"
+    elif suffix == ".mp3":
+        content_type = "audio/mpeg"
+    else:
+        content_type = "application/octet-stream"
     range_header = request.headers.get("range")
     if range_header:
         try:

@@ -4,8 +4,13 @@ Why a separate module: Tencent uses TC3-HMAC-SHA256 request signing and an
 async task model (CreateRecTask -> poll DescribeTaskStatus), so it cannot go
 through the OpenAI-compatible `/audio/transcriptions` path.
 
-Audio is sent inline (SourceType=1) because the files live on a private LAN.
-That path caps the request at 5MB base64, so callers must pass mp3 segments.
+Two upload channels:
+  * SourceType=1 — inline base64 (``transcribe_native``). The files live on a
+    private LAN, so this caps the request at 3.6MB base64; callers pass mp3
+    segments (the segmented 兜底 path).
+  * SourceType=0 — public URL (``transcribe_url``). The server hands Tencent a
+    signed, expiring media URL (Tailscale Funnel etc.) and Tencent downloads
+    the whole file itself — no size cap, one task for the entire recording.
 """
 from __future__ import annotations
 
@@ -105,42 +110,19 @@ def _call(
     return resp
 
 
-def transcribe_native(
-    part: Path,
+def _poll_task(
     secret_id: str,
     secret_key: str,
-    region: str = "ap-guangzhou",
-    engine: str = "",
-    poll_interval: float = 2.0,
-    poll_timeout: float = 300.0,
-) -> list[dict[str, Any]]:
-    """Transcribe one audio file. Returns segments with absolute file-relative
-    times (caller adds its own offset).
+    task_id: Any,
+    region: str,
+    poll_interval: float,
+    poll_timeout: float,
+) -> dict[str, Any]:
+    """Poll DescribeTaskStatus until the task settles.
 
-    ResTextFormat=3 is used so Tencent splits the result at punctuation, which
-    is exactly what subtitles need.
+    Status codes: 0=waiting, 1=doing, 2=success, 3=failed.
+    Returns the ``Data`` object of the successful DescribeTaskStatus response.
     """
-    raw = part.read_bytes()
-    if len(raw) > MAX_DATA_BYTES:
-        raise RuntimeError(
-            f"音频过大（{len(raw)/1048576:.1f}MB），腾讯云直传上限约 3.6MB；请缩短切段或降低码率。"
-        )
-    data_b64 = base64.b64encode(raw).decode()
-
-    create_payload = {
-        "EngineModelType": engine or DEFAULT_ENGINE,
-        "ChannelNum": 1,          # 16k audio must be mono
-        "ResTextFormat": 3,       # split at punctuation — subtitle friendly
-        "SourceType": 1,          # inline base64 (files are on a private LAN)
-        "Data": data_b64,
-        "DataLen": len(raw),
-    }
-    resp = _call(secret_id, secret_key, "CreateRecTask", create_payload, region, timeout=120)
-    task_id = (resp.get("Data") or {}).get("TaskId")
-    if not task_id:
-        raise RuntimeError(f"腾讯云未返回 TaskId: {json.dumps(resp)[:200]}")
-
-    # poll until the task settles (0=waiting, 1=doing, 2=success, 3=failed)
     deadline = time.time() + poll_timeout
     while True:
         if time.time() > deadline:
@@ -150,10 +132,17 @@ def transcribe_native(
         data = st.get("Data") or {}
         status = data.get("Status")
         if status == 2:
-            break
+            return data
         if status == 3:
             raise RuntimeError(f"腾讯云识别失败: {data.get('ErrorMsg') or '未知原因'}（TaskId={task_id}）")
 
+
+def _parse_result(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Turn a settled DescribeTaskStatus payload into FILE-RELATIVE segments.
+
+    Times stay file-relative (offset invariant): the caller converts to wall
+    clock via shift_to_wall — the only relative->absolute conversion point.
+    """
     segments: list[dict[str, Any]] = []
     for item in data.get("ResultDetail") or []:
         text = (item.get("FinalSentence") or "").strip()
@@ -168,6 +157,87 @@ def transcribe_native(
             "speaker": item.get("SpeakerId"),
         })
     return segments
+
+
+def _submit_task(
+    secret_id: str,
+    secret_key: str,
+    create_payload: dict[str, Any],
+    region: str,
+) -> Any:
+    """CreateRecTask and return the TaskId (raises on missing TaskId)."""
+    resp = _call(secret_id, secret_key, "CreateRecTask", create_payload, region, timeout=120)
+    task_id = (resp.get("Data") or {}).get("TaskId")
+    if not task_id:
+        raise RuntimeError(f"腾讯云未返回 TaskId: {json.dumps(resp)[:200]}")
+    return task_id
+
+
+def transcribe_native(
+    part: Path,
+    secret_id: str,
+    secret_key: str,
+    region: str = "ap-guangzhou",
+    engine: str = "",
+    poll_interval: float = 2.0,
+    poll_timeout: float = 300.0,
+) -> list[dict[str, Any]]:
+    """Transcribe one audio file via inline base64 (SourceType=1).
+
+    Returns segments with absolute file-relative times (caller adds its own
+    offset). ResTextFormat=3 is used so Tencent splits the result at
+    punctuation, which is exactly what subtitles need.
+    """
+    raw = part.read_bytes()
+    if len(raw) > MAX_DATA_BYTES:
+        raise RuntimeError(
+            f"音频过大（{len(raw)/1048576:.1f}MB），腾讯云直传上限约 3.6MB；请缩短切段或降低码率。"
+        )
+    data_b64 = base64.b64encode(raw).decode()
+
+    create_payload = {
+        "EngineModelType": engine or DEFAULT_ENGINE,
+        "ChannelNum": 1,          # 16k audio must be mono
+        "ResTextFormat": 3,       # split at punctuation — subtitle friendly
+        "SourceType": 1,          # inline base64 (segmented 兜底 path)
+        "Data": data_b64,
+        "DataLen": len(raw),
+    }
+    task_id = _submit_task(secret_id, secret_key, create_payload, region)
+    data = _poll_task(secret_id, secret_key, task_id, region, poll_interval, poll_timeout)
+    return _parse_result(data)
+
+
+def transcribe_url(
+    audio_url: str,
+    secret_id: str,
+    secret_key: str,
+    region: str = "ap-guangzhou",
+    engine: str = "",
+    poll_interval: float = 2.0,
+    poll_timeout: float = 3600.0,
+) -> list[dict[str, Any]]:
+    """Transcribe a whole recording from a public URL (SourceType=0).
+
+    ``audio_url`` must be reachable from Tencent's servers (e.g. through
+    Tailscale Funnel). A signed, expiring token in the query string IS the
+    credential — no session cookie is involved. The URL should point at
+    already-compressed mono 16k audio so the download stays small.
+
+    Returns FILE-RELATIVE segments (offset invariant), same as transcribe_native.
+    """
+    if not (audio_url or "").strip():
+        raise RuntimeError("腾讯云 URL 识别需要音频下载地址")
+    create_payload = {
+        "EngineModelType": engine or DEFAULT_ENGINE,
+        "ChannelNum": 1,
+        "ResTextFormat": 3,
+        "SourceType": 0,          # pull from Url — no size cap
+        "Url": audio_url,
+    }
+    task_id = _submit_task(secret_id, secret_key, create_payload, region)
+    data = _poll_task(secret_id, secret_key, task_id, region, poll_interval, poll_timeout)
+    return _parse_result(data)
 
 
 def test_connection(

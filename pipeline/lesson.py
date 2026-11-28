@@ -179,7 +179,7 @@ def audio_transcribe_with_failover(
 
     errors: list[str] = []
     for model in ordered_models(cfg, "asr_model", "asr", "asr_models"):
-        mode = mode_for_model(model)
+        mode = mode_for_model(model, base)
         try:
             with _httpx.Client(
                 timeout=_httpx.Timeout(connect=15, read=300, write=120, pool=15)

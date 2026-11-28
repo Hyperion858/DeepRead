@@ -146,7 +146,7 @@ def test_arbiter_updates_right_sentence_after_sort():
     orig = lesson_mod.chat_with_failover
     lesson_mod.chat_with_failover = fake
     try:
-        out = al.align([dict(s) for s in asr], cues, align_base="asr", cfg={"chat_model": "stub"})
+        out = al.align([dict(s) for s in asr], cues, cfg={"chat_model": "stub"})
     finally:
         lesson_mod.chat_with_failover = orig
     texts = [s["text"] for s in out]
@@ -193,7 +193,7 @@ def test_align_dedupes_identical_time_and_text():
         _seg(0, 4, "same words repeated here"),   # exact duplicate pair
         _seg(20, 24, "different later sentence"),
     ]
-    out = al.align(asr, [], align_base="asr")
+    out = al.align(asr, [])
     assert len(out) == 2
 
 

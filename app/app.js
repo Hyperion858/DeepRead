@@ -1722,10 +1722,15 @@ function renderSettings() {
     const pid = p.id || "";
     const kind = p.kind || "openai";
     const isTc = kind === "tencent";
+    const isDoubao = kind === "doubao";
+    const isGroq = kind === "groq";
+    const kindDesc = {
+      tencent: "腾讯云语音识别（录音文件识别，需 SecretId/SecretKey）",
+      doubao: "火山豆包录音文件识别（整段 URL 识别，需公网回调域名）",
+      groq: "Groq（whisper-large-v3，OpenAI 兼容接口，免费档有分钟级限流）",
+    }[kind] || "配置连接信息与该提供商可用的模型";
     titleEl.textContent = p.name || `API ${i + 1}`;
-    subEl.textContent = isTc
-      ? "腾讯云语音识别（录音文件识别，需 SecretId/SecretKey）"
-      : "配置连接信息与该提供商可用的模型";
+    subEl.textContent = kindDesc;
     const pool = globalPool[pid] || [];
     // capability lookup: freshly fetched list first, then the tags the server
     // sends with the config (so labels survive a page reload)
@@ -1777,8 +1782,10 @@ function renderSettings() {
         <div class="prov-detail-status"><span class="prov-dot ${st.cls}"></span><span class="prov-status ${st.cls}">${st.text}</span></div>
         <div class="form-row"><label>接口类型</label>
           <select class="p-kind">
-            <option value="openai"${isTc ? "" : " selected"}>OpenAI 兼容（通用）</option>
+            <option value="openai"${kind === "openai" ? " selected" : ""}>OpenAI 兼容（通用）</option>
             <option value="tencent"${isTc ? " selected" : ""}>腾讯云语音识别</option>
+            <option value="doubao"${isDoubao ? " selected" : ""}>火山豆包录音文件识别</option>
+            <option value="groq"${isGroq ? " selected" : ""}>Groq（whisper）</option>
           </select></div>
         <div class="form-row"><label>名称</label>
           <input class="p-name" value="${esc(p.name)}" placeholder="名称（如 阿里云百炼）"></div>
@@ -1805,18 +1812,25 @@ function renderSettings() {
             ].map(([v, label]) =>
               `<option value="${v}"${(p.engine || "16k_zh_en_2.0") === v ? " selected" : ""}>${label}</option>`).join("")}
           </select></div>
-        <div class="mp-hint">ⓘ 腾讯云按音频时长计费，每月有免费额度。音频通过数据直传（≤3.6MB/段），会自动转 mp3。</div>
+        <div class="mp-hint">ⓘ 腾讯云按音频时长计费，每月有免费额度。切段直传走数据直传（≤3.6MB/段）；「整段 URL 识别」模式则给腾讯一个带签名的临时下载地址，无大小上限。</div>
+        ` : isDoubao ? `
+        <div class="form-row"><label>API Key</label>
+          <input class="p-key" type="password" value="${esc(p.api_key)}" placeholder="火山引擎 API Key（新版鉴权只填此项）"></div>
+        <div class="form-row"><label>AppID（可选）</label>
+          <input class="p-app-id" value="${esc(p.app_id || "")}" placeholder="旧版鉴权填 AppID + Access Token"></div>
+        <div class="mp-hint">ⓘ 豆包录音文件识别<b>只支持整段 URL</b>：需在「转写设置」页配置公网回调域名（如 Tailscale Funnel 地址）。按音频时长计费，支持 ≤5GB / ≤5 小时文件。</div>
         ` : `
         <div class="form-row"><label>Base URL</label>
-          <input class="p-url" value="${esc(p.base_url)}" placeholder="https://.../v1"></div>
+          <input class="p-url" value="${esc(p.base_url || (isGroq ? "https://api.groq.com/openai/v1" : ""))}" placeholder="${isGroq ? "https://api.groq.com/openai/v1" : "https://.../v1"}"></div>
         <div class="form-row"><label>API Key</label>
           <input class="p-key" type="password" value="${esc(p.api_key)}" placeholder="sk-..."></div>
+        ${isGroq ? `<div class="mp-hint">ⓘ 免费档限流：20 请求/分钟、2000 请求/天、7200 音频秒/小时；单文件 ≤25MB（切段自动处理）。推荐模型 whisper-large-v3。</div>` : ""}
         `}
         <div class="form-actions">
           <button class="primary prov-done" data-done="${i}" style="padding:8px 22px">确定</button>
           <button class="prov-test" data-test="${i}">测试连接</button>
         </div>
-        ${isTc ? "" : poolHtml}
+        ${(isTc || isDoubao) ? "" : poolHtml}
       </div>`;
 
     // switching interface type must re-render: tencent and openai use different fields
@@ -1832,6 +1846,8 @@ function renderSettings() {
         const p = providers[selectedProvider];
         if (p && p.kind === "tencent") {
           if (!p.secret_id || !p.secret_key) { toast("请填写 SecretId 与 SecretKey"); return; }
+        } else if (p && p.kind === "doubao") {
+          if (!p.api_key) { toast("请填写豆包 API Key"); return; }
         } else if (p && !p.base_url) { toast("请填写 Base URL"); return; }
         const ok = await saveProviders();
         if (!ok) return;
@@ -1847,16 +1863,20 @@ function renderSettings() {
         if (!p) return;
         if (p.kind === "tencent") {
           if (!p.secret_id || !p.secret_key) { toast("请填写 SecretId 与 SecretKey"); return; }
+        } else if (p.kind === "doubao") {
+          if (!p.api_key) { toast("请填写豆包 API Key"); return; }
         } else if (!p.base_url) { toast("请填写 Base URL"); return; }
         const statusEl = wrap.querySelector(".prov-status");
         const dotEl = wrap.querySelector(".prov-dot");
         btn.disabled = true;
         if (statusEl) { statusEl.textContent = "测试中…"; statusEl.className = "prov-status"; }
-        logLine("info", `测试连接「${p.name || "API"}」 ${p.kind === "tencent" ? "腾讯云语音识别" : p.base_url}`);
+        logLine("info", `测试连接「${p.name || "API"}」 ${kindDesc || p.base_url}`);
         try {
           const payload = p.kind === "tencent"
             ? { provider_id: p.id, kind: "tencent", secret_id: p.secret_id,
                 secret_key: p.secret_key, region: p.region }
+            : p.kind === "doubao"
+            ? { provider_id: p.id, kind: "doubao", api_key: p.api_key, app_id: p.app_id }
             : { provider_id: p.id, base_url: p.base_url, api_key: p.api_key };
           const res = await api("/api/config/test_provider", {
             method: "POST",
@@ -1866,7 +1886,7 @@ function renderSettings() {
           setProvStatus(p, { ok, count: res.count || 0 });
           if (statusEl) {
             statusEl.textContent = ok
-              ? (p.kind === "tencent" ? "✓ 凭证有效" : `✓ 已连通 · ${res.count} 个模型`)
+              ? (p.kind === "tencent" || p.kind === "doubao" ? "✓ 凭证有效" : `✓ 已连通 · ${res.count} 个模型`)
               : "✗ 连接失败";
             statusEl.className = "prov-status " + (ok ? "ok" : "fail");
           }
@@ -2059,8 +2079,8 @@ function renderSettings() {
     cur.name = body.querySelector(".p-name").value.trim() || `API ${selectedProvider + 1}`;
     const kindEl = body.querySelector(".p-kind");
     cur.kind = kindEl ? kindEl.value : "openai";
+    const q = (sel) => { const el = body.querySelector(sel); return el ? el.value.trim() : ""; };
     if (cur.kind === "tencent") {
-      const q = (sel) => { const el = body.querySelector(sel); return el ? el.value.trim() : ""; };
       cur.secret_id = q(".p-secret-id");
       cur.secret_key = q(".p-secret-key");
       cur.app_id = q(".p-app-id");
@@ -2068,9 +2088,15 @@ function renderSettings() {
       cur.engine = q(".p-engine");
       cur.base_url = "";
       cur.api_key = "";
+    } else if (cur.kind === "doubao") {
+      cur.api_key = q(".p-key");
+      cur.app_id = q(".p-app-id");
+      cur.base_url = "";
+      delete cur.secret_id;
+      delete cur.secret_key;
     } else {
-      cur.base_url = body.querySelector(".p-url").value.trim();
-      cur.api_key = body.querySelector(".p-key").value.trim();
+      cur.base_url = q(".p-url");
+      cur.api_key = q(".p-key");
       delete cur.secret_id;
       delete cur.secret_key;
       delete cur.app_id;
@@ -2138,12 +2164,19 @@ function renderTranscribeSettings() {
 
         <div class="cfg-card">
           <div class="cfg-card-head"><span class="cfg-card-title">🎙 语音转写</span></div>
-          <div class="mp-hint" style="margin:0 0 12px">音频切 60 秒段逐段转写，可多选模型按顺序 failover。后续 OCR / 翻译 / 精讲流程完全相同。</div>
+          <div class="form-row"><label>识别模式</label>
+            <select id="tr-asr-mode">
+              <option value="segmented">切段直传（兜底模式 · 默认）</option>
+              <option value="filetrans">整段 URL 识别（腾讯云 filetrans / 豆包，需公网回调域名）</option>
+            </select></div>
+          <div class="mp-hint" style="margin:4px 0 12px" id="tr-asr-mode-hint">切段直传：音频在本地切小段逐段转写，可多选模型按顺序 failover，后续 OCR / 翻译 / 精讲流程完全相同。整段 URL 识别：把整段录音的公网下载地址（带签名临时 token，1 小时有效）交给云厂商的录音文件识别，无大小上限、整段一次出时间戳；整段失败时腾讯云会自动降级回切段兜底模式。</div>
+          <div class="form-row"><label>公网回调域名（filetrans 需要）</label>
+            <input id="tr-public-url" placeholder="https://你的主机名.ts.net（Tailscale Funnel 地址，需能从公网访问本服务）"></div>
           <div class="form-row"><label>语音转写用哪个 API 提供商</label><select id="tr-prov-asr"></select></div>
           <div class="mp-slot" id="tr-mp-asr"></div>
           <div class="mp-hint" style="margin-top:8px">💡 推荐 <b>qwen-audio-3.0-asr-flash</b>：走原生识别接口，返回<b>逐词精确时间戳</b>，字幕对得准。<b>qwen3.x-omni-flash</b> 也能转写，但没有时间戳（字幕只能估算）。</div>
           <div class="tune-row" style="margin-top:10px">
-            <div class="tune-label">转写并发数：<small>分段转写并发（2-6）</small></div>
+            <div class="tune-label">转写并发数：<small>切段兜底模式的分段转写并发（2-6），整段 URL 模式不适用</small></div>
             <div class="tune-ctl"><input type="number" id="cfg-asr-workers" min="1" max="8"></div>
           </div>
         </div>
@@ -2320,6 +2353,8 @@ function renderTranscribeSettings() {
     document.getElementById("cfg-ocr-workers").value = cfgCache.ocr_workers || 6;
     document.getElementById("cfg-asr-workers").value = cfgCache.asr_workers || 4;
     document.getElementById("cfg-tr-workers").value = cfgCache.translate_workers || 3;
+    document.getElementById("tr-asr-mode").value = cfgCache.asr_mode || "segmented";
+    document.getElementById("tr-public-url").value = cfgCache.public_base_url || "";
     drawRoleProviders();
     drawAllRolePickers();
   }
@@ -2338,6 +2373,8 @@ function renderTranscribeSettings() {
       ocr_bottom_crop: parseFloat(document.getElementById("cfg-ocr-crop").value) || 0.22,
       asr_workers: parseInt(document.getElementById("cfg-asr-workers").value, 10) || 4,
       translate_workers: parseInt(document.getElementById("cfg-tr-workers").value, 10) || 3,
+      asr_mode: document.getElementById("tr-asr-mode").value || "segmented",
+      public_base_url: document.getElementById("tr-public-url").value.trim(),
     };
     ROLE_META.forEach((r) => {
       body[`${r.key}_model`] = rolePicked[r.key][0] || "";

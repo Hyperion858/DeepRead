@@ -711,25 +711,36 @@ def _native_url(base_url: str) -> str:
     return f"{root}/api/v1/services/aigc/multimodal-generation/generation"
 
 
-def is_native_asr_model(model: str) -> bool:
-    """Dedicated ASR models speak the native endpoint and return timestamps."""
+def is_native_asr_model(model: str, base_url: str = "") -> bool:
+    """Dedicated DashScope ASR models speak the native endpoint and return
+    word-level timestamps.
+
+    The model-name check alone is NOT enough: "XingChenASR" on SiliconFlow
+    contains the "asr" substring but must go through the OpenAI-compatible
+    /audio/transcriptions endpoint — routing it to DashScope's native
+    multimodal-generation endpoint fails. The native endpoint only exists on
+    DashScope-compatible hosts, so the base_url must agree.
+    """
     low = (model or "").lower()
     if "realtime" in low:          # realtime variants need a WebSocket session
         return False
     if "omni" in low:              # omni models are chat-style, no timestamps
         return False
-    return ("asr" in low) or ("fun-asr" in low)
+    if not (("asr" in low) or ("fun-asr" in low)):
+        return False
+    root = (base_url or "").lower()
+    return "dashscope" in root or "aliyun" in root
 
 
-def mode_for_model(model: str) -> str:
+def mode_for_model(model: str, base_url: str = "") -> str:
     """Single source of truth for how a model must be called.
 
-    native -> DashScope ASR endpoint (word-level timestamps)
+    native -> DashScope ASR endpoint (word-level timestamps; DashScope hosts only)
     chat   -> /chat/completions + input_audio (omni/end-to-end audio)
-    api    -> /audio/transcriptions (whisper-style)
+    api    -> /audio/transcriptions (whisper-style, incl. text-only responses)
     """
     low = (model or "").lower()
-    if is_native_asr_model(model):
+    if is_native_asr_model(model, base_url):
         return "native"
     if any(k in low for k in ("omni", "qwen-audio", "audio-chat", "gemini", "gpt-4o-audio")):
         return "chat"
@@ -989,9 +1000,11 @@ def _provider(cfg: dict[str, Any]) -> dict[str, Any]:
           "chat"    -> chat completions + input_audio (omni models, no timestamps)
           "api"     -> /v1/audio/transcriptions (whisper-style)
           "tencent" -> Tencent Cloud 录音文件识别 (TC3 signing, async task)
+          "doubao"  -> Volcano 豆包录音文件识别 (URL-only, async task)
 
-    A provider with kind="tencent" always uses the Tencent path; otherwise the
-    mode is inferred from the model name.
+    A provider with an explicit kind="tencent"/"doubao"/"groq" always uses
+    that path; otherwise the mode is inferred from the model name + base_url.
+    groq is OpenAI-compatible (mode "api") with a default base_url.
     """
     providers = cfg.get("providers") or []
     pid = cfg.get("asr_provider")
@@ -1010,8 +1023,13 @@ def _provider(cfg: dict[str, Any]) -> dict[str, Any]:
     kind = (prov or {}).get("kind") or "openai"
     if kind == "tencent":
         mode = "tencent"
+    elif kind == "doubao":
+        mode = "doubao"
+    elif kind == "groq":
+        mode = "api"
+        base = base or "https://api.groq.com/openai/v1"
     else:
-        mode = mode_for_model(model)
+        mode = mode_for_model(model, base)
 
     return {
         "base_url": base, "api_key": key, "model": model,
@@ -1064,6 +1082,114 @@ def sanitize_segments(
     return out
 
 
+def _finalize_segments(
+    segments: list[dict[str, Any]],
+    duration: float,
+    progress_cb: Callable[[float, str], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Shared tail of every transcription path: sanitize, sort, clamp.
+
+    Guard against offset misalignment / bogus provider timestamps: any
+    segment that lands past the media duration or before its start is
+    garbage and would poison the timeline ("sentences at 52 minutes" or
+    negative times in a short video). Adjacent windows can also disagree by
+    a few hundredths of a second at boundaries — clamp the overlap so the
+    UI never shows duplicated subtitle lines.
+    """
+    segments = sanitize_segments(segments, duration)
+    segments.sort(key=lambda s: s["start"])
+    for i in range(1, len(segments)):
+        prev_end = segments[i - 1]["end"]
+        if segments[i]["start"] < prev_end - 0.01:
+            segments[i]["start"] = prev_end
+        if segments[i]["end"] <= segments[i]["start"]:
+            segments[i]["end"] = segments[i]["start"] + 0.05
+    if progress_cb:
+        progress_cb(1.0, f"转写完成，共 {len(segments)} 段")
+    return segments
+
+
+def _transcribe_whole_file(
+    prov: dict[str, Any],
+    model: str,
+    media_path: Path,
+    audio_url: str,
+    progress_cb: Callable[[float, str], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Whole-recording recognition via a public URL (filetrans).
+
+    The engine downloads the audio itself — no local ffmpeg slicing, no
+    per-part polling. Same safety net as the segmented path (A1): envelope
+    validation against the real media duration, one retry on violations,
+    drop the offenders if violations persist. Offset invariant holds with
+    offset 0 (the engine returns absolute media times); shift_to_wall is
+    still the single conversion point.
+
+    The timeline then goes through the SAME A4 gate as every other path in
+    server.run_pipeline — filetrans output gets no shortcut.
+    """
+    duration = probe_duration(media_path)
+    mode = prov["mode"]
+    if progress_cb:
+        progress_cb(0.05, "提交整段识别任务…")
+
+    def _call() -> list[dict[str, Any]]:
+        if mode == "tencent":
+            from pipeline import tencent_asr
+            return tencent_asr.transcribe_url(
+                audio_url,
+                secret_id=prov.get("secret_id", ""),
+                secret_key=prov.get("secret_key", ""),
+                region=prov.get("region") or "ap-guangzhou",
+                engine=prov.get("engine", ""),
+            )
+        if mode == "doubao":
+            from pipeline import doubao_asr
+            return doubao_asr.transcribe_url(
+                audio_url,
+                app_id=prov.get("app_id", ""),
+                api_key=prov.get("api_key", ""),
+                progress_cb=progress_cb,
+            )
+        raise RuntimeError(f"模式 {mode} 不支持整段 URL 识别")
+
+    if should_cancel and should_cancel():
+        raise PipelineCancelled()
+    segs = _call()
+    viol = _envelope_violations(segs, duration)
+    if viol:
+        msg = f"整段识别包络校验失败 {len(viol)}/{len(segs)} 段，重试一次…"
+        _log.warning(msg)
+        if progress_cb:
+            progress_cb(0.9, msg)
+        if should_cancel and should_cancel():
+            raise PipelineCancelled()
+        segs2 = _call()
+        viol2 = _envelope_violations(segs2, duration)
+        if len(viol2) < len(viol):
+            segs, viol = segs2, viol2
+    if viol:
+        msg = (f"整段识别重试后仍有 {len(viol)} 段越界 "
+               f"({[round(float(segs[j].get('start', 0) or 0), 2) for j in viol[:5]]}…)，已丢弃")
+        _log.warning(msg)
+        if progress_cb:
+            progress_cb(0.9, msg)
+        bad = set(viol)
+        segs = [s for j, s in enumerate(segs) if j not in bad]
+    # offset invariant: whole-file results sit at offset 0; the conversion
+    # point stays shift_to_wall for every path
+    segs = shift_to_wall(segs, 0.0)
+    for s in segs:
+        if not s.get("lang"):
+            s["lang"] = detect_lang(s["text"])
+    from pipeline.lesson import note_model_result
+    note_model_result(prov.get("provider_id", ""), model, True)
+    if progress_cb:
+        progress_cb(0.95, f"整段识别完成，共 {len(segs)} 段")
+    return segs
+
+
 def transcribe(
     media_path: Path,
     cfg: dict[str, Any],
@@ -1071,18 +1197,50 @@ def transcribe(
     progress_cb: Callable[[float, str], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     workers: int = 4,
+    audio_url: str = "",
 ) -> list[dict[str, Any]]:
     prov = _provider(cfg)
     base_url = prov["base_url"]
     api_key = prov["api_key"]
     model = prov["model"]
     mode = prov["mode"]
+    # asr_mode: "filetrans" hands the whole recording to the engine via a
+    # public URL (Tencent SourceType=0 / Doubao); "segmented" slices the
+    # audio locally and transcribes part by part (兜底 mode). Doubao has no
+    # inline channel, so it is whole-URL only.
+    asr_mode = str(cfg.get("asr_mode") or "segmented").strip().lower()
+    whole_file = (mode == "doubao") or (mode == "tencent" and asr_mode == "filetrans")
+
+    if whole_file:
+        if not audio_url:
+            if mode == "doubao":
+                raise RuntimeError(
+                    "豆包录音文件识别只支持整段 URL：请在「转写设置」页配置公网回调域名"
+                    "（如 Tailscale Funnel 地址）后重试"
+                )
+            _log.warning("filetrans 模式缺少公网音频 URL，降级为切段兜底模式")
+            if progress_cb:
+                progress_cb(0.0, "未配置公网回调域名，整段识别不可用，使用切段兜底模式…")
+        else:
+            try:
+                segs = _transcribe_whole_file(
+                    prov, model, media_path, audio_url, progress_cb, should_cancel)
+                return _finalize_segments(segs, probe_duration(media_path), progress_cb)
+            except PipelineCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001 — degrade, never half-fail
+                if mode == "doubao":
+                    raise   # Doubao has no inline channel: no fallback exists
+                _log.warning("整段 filetrans 失败，降级为切段兜底模式: %s", exc)
+                if progress_cb:
+                    progress_cb(0.0, f"整段识别失败（{str(exc)[:120]}），降级切段兜底…")
+
     # several ASR models selected: walk them in order, marking failures
     selected_models = [m for m in (cfg.get("asr_models") or []) if m] or [model]
     if mode == "tencent":
         if not prov.get("secret_id") or not prov.get("secret_key"):
             raise RuntimeError("腾讯云 SecretId / SecretKey 未配置")
-    elif not base_url:
+    elif mode != "doubao" and not base_url:
         raise RuntimeError("转写 API base_url 未配置")
     # native / tencent return real timestamps, so long windows are fine.
     # api-mode providers may be text-only (SenseVoiceSmall): shorter windows
@@ -1215,21 +1373,5 @@ def transcribe(
             if progress_cb:
                 progress_cb(done / len(parts), f"转写分段 {done}/{len(parts)}…")
 
-    # guard against offset misalignment / bogus provider timestamps: any
-    # segment that lands past the media duration or before its start is
-    # garbage and would poison the timeline ("sentences at 52 minutes" or
-    # negative times in a short video)
     duration = probe_duration(wav)
-    all_segments = sanitize_segments(all_segments, duration)
-    all_segments.sort(key=lambda s: s["start"])
-    # clamp sub-segment boundary overlaps: adjacent windows can disagree by a
-    # few hundredths of a second, which shows up as duplicated subtitle lines
-    for i in range(1, len(all_segments)):
-        prev_end = all_segments[i - 1]["end"]
-        if all_segments[i]["start"] < prev_end - 0.01:
-            all_segments[i]["start"] = prev_end
-        if all_segments[i]["end"] <= all_segments[i]["start"]:
-            all_segments[i]["end"] = all_segments[i]["start"] + 0.05
-    if progress_cb:
-        progress_cb(1.0, f"转写完成，共 {len(all_segments)} 段")
-    return all_segments
+    return _finalize_segments(all_segments, duration, progress_cb)
