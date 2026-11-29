@@ -55,11 +55,13 @@ BAND_PROBE_FRAMES = 12      # frames sampled to locate the strip
 BAND_PROBE_WIDTH = 160      # thumbnail width; row resolution ≈ frame_h/this
 BAND_SEARCH_FROM = 0.45     # captions never live above this fraction
 BAND_PAD = 0.012            # pad the detected run so glyph ascenders survive
-BAND_BRIDGE_ROWS = 4        # a two-line subtitle is ONE strip; at 90 rows
-                            # a line gap is 2-4 rows, so bridge that much
-BAND_ROW_FACTOR = 4.0       # a text row is ≥4x the frame's own row texture
-BAND_ROW_FLOOR = 1.5        # absolute floor, so a flat frame's noise is not text
+BAND_BRIDGE_ROWS = 6        # a two-line subtitle is ONE strip; at 90 rows a
+                            # line gap is 2-5 rows, so bridge that much
+BAND_NEIGHBOURHOOD = 6      # rows either side that define "locally elevated"
+BAND_CONTRAST_RATIO = 0.15  # a text row beats its neighbourhood by 15%
+BAND_CONTRAST_FLOOR = 1.0   # ...and by at least this much, on flat footage
 BAND_MIN_HEIGHT = 0.05      # never hand scene detection a 1-row sliver
+BAND_MIN_RUN_ROWS = 2       # a one-row hit is an edge, not a line of text
 BAND_MAX_HEIGHT = 0.34      # a "caption" taller than a third is a text card
 # Only used when detection finds nothing (no burned-in captions, a talking
 # head with no text, an ffmpeg that refused to hand over a frame). Kept wide
@@ -90,10 +92,20 @@ def _vision_provider(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def _gray_frame(media_path: Path, t: float, width: int = BAND_PROBE_WIDTH) -> tuple[bytes, int]:
-    """One frame as raw grey bytes at ``width`` px wide, straight from ffmpeg."""
+    """One frame as raw grey bytes at ``width`` px wide, straight from ffmpeg.
+
+    Seeks to the first keyframe at or after ``t``. Decoding a full inter frame
+    after the seek dominated the whole probe: 2.4 s per sample on the N1 box,
+    30 s for the twelve probes. Keyframe-only decoding cuts that to 0.9 s with
+    byte-identical output — a caption's rows don't care which frame of the GOP
+    they were measured on. If a container has no keyframes at all this returns
+    nothing, which the caller already treats as "no evidence" and answers with
+    the generous bottom strip.
+    """
     try:
         r = subprocess.run(
-            ["ffmpeg", "-v", "error", "-ss", f"{max(t, 0.0):.3f}", "-i", str(media_path),
+            ["ffmpeg", "-v", "error", "-skip_frame", "nokey",
+             "-ss", f"{max(t, 0.0):.3f}", "-i", str(media_path),
              "-frames:v", "1", "-vf", f"scale={width}:-2,format=gray",
              "-f", "rawvideo", "-"],
             capture_output=True, timeout=60)
@@ -135,11 +147,12 @@ def detect_caption_band(
     """Locate the burned-caption strip as ``(top_fraction, height_fraction)``.
 
     Samples frames across the whole video, scores every row by horizontal edge
-    energy, and keeps the rows that light up in at least half the frames — a
-    caption is present in most frames, a tree is not. Returns None when the
-    evidence is too thin, so the caller can fall back to the safe bottom strip.
+    energy against its own neighbourhood, and keeps the rows that stand out in
+    at least a third of the frames — a caption holds its rows, swaying grass,
+    a walking person or a moving camera do not. Returns None when the evidence
+    is too thin, so the caller can fall back to the safe bottom strip.
 
-    The returned box is the **tight** one (only the rows that lit up). The
+    The returned box is the **tight** one (only the rows that stood out). The
     top edge is the number that matters; see ``_band_filter`` for why callers
     grow it differently.
     """
@@ -159,22 +172,43 @@ def detect_caption_band(
     rows = min(len(e) for e in energies)
     if rows < 40:
         return None
+    search_from = int(rows * BAND_SEARCH_FROM)
+
+    # A row is "text" when it stands out from its own neighbourhood, not from
+    # the whole frame. The first version compared every row against the frame
+    # median times four, which works on a calm picture and collapses on a
+    # busy one: on real footage of a pony in a sunlit field the grass pushed
+    # the median row energy to 17 and the caption rows only reached 24 — a
+    # threshold of 69 that nothing could ever clear, so detection returned
+    # nothing and the crop fell back blind.
+    #
+    # Local contrast is scale-free: white glyphs on grass beat their
+    # surrounding rows by the same relative margin as white glyphs on a flat
+    # gradient, so one rule covers both. Votes across frames then discard
+    # whatever moves — a caption holds its rows, swaying grass does not.
     votes = [0] * rows
     for e in energies:
-        ordered = sorted(e[:rows])
-        median = ordered[len(ordered) // 2]
-        # A text row is an order of magnitude above the frame's own texture,
-        # whatever the picture holds or how heavy the glyphs are. A fixed
-        # "+6" bar did not survive contact with real footage: on a bilingual
-        # frame the Chinese line scored 5.3 and fell under a 6.7 bar, so only
-        # the bold Latin line below it was found and the crop cut the Chinese
-        # line away entirely. Scaling off the row median adapts to the frame.
-        threshold = max(median * BAND_ROW_FACTOR, BAND_ROW_FLOOR)
-        for y in range(rows):
-            if e[y] > threshold:
+        for y in range(search_from, rows):
+            lo = max(search_from, y - BAND_NEIGHBOURHOOD)
+            hi = min(rows, y + BAND_NEIGHBOURHOOD + 1)
+            around = sorted(e[lo:y] + e[y + 1:hi])
+            if not around:
+                continue
+            # The baseline is the middle of the neighbourhood: text has to be
+            # a minority of a 2*BAND_NEIGHBOURHOOD window to read as text.
+            # That holds for every real caption (a line is 3-6 rows at this
+            # thumbnail size) and is what keeps textured footage — grass, a
+            # printed jacket — from reading as text everywhere. A full-frame
+            # title card is the one case it does not cover, and that is fine:
+            # a title card is not a subtitle, and the caller falls back.
+            base = around[len(around) // 2]
+            if e[y] - base > max(base * BAND_CONTRAST_RATIO, BAND_CONTRAST_FLOOR):
                 votes[y] += 1
-    need = max(2, len(energies) // 2)
-    hits = [y for y in range(int(rows * BAND_SEARCH_FROM), rows) if votes[y] >= need]
+    # a caption need not hold the screen the whole time; a third of the probes
+    # is enough evidence, while still being far more than moving background
+    # can accumulate at any one row
+    need = max(2, len(energies) // 3)
+    hits = [y for y in range(search_from, rows) if votes[y] >= need]
     if not hits:
         return None
     # bridge a line gap: a two-line bilingual caption is ONE strip
@@ -184,7 +218,21 @@ def detect_caption_band(
             runs[-1][1] = y
         else:
             runs.append([y, y])
-    lo, hi = max(runs, key=lambda r: r[1] - r[0])
+    # a single row that stands out is a horizontal edge (a rail, a table, the
+    # top of a caption bar) — real text is at least two rows at this resolution
+    runs = [r for r in runs if r[1] - r[0] + 1 >= BAND_MIN_RUN_ROWS]
+    if not runs:
+        return None
+    # Weak bands are ignored, strong ones are not. A caption in every frame
+    # collects votes on nearly every probe; a patterned jacket in real footage
+    # managed 5 of 12 against the caption's 11, and a rail managed one row.
+    # Requiring half the strongest run's evidence drops both, and taking the
+    # TOPMOST survivor is the safe direction: cropping above the caption only
+    # adds background, cropping below its top edge cuts a line in half.
+    peak = max(max(votes[y] for y in range(a, b + 1)) for a, b in runs)
+    strong = [r for r in runs
+              if max(votes[y] for y in range(r[0], r[1] + 1)) * 2 >= peak]
+    lo, hi = strong[0]
     top = max(BAND_SEARCH_FROM, lo / rows - BAND_PAD)
     bottom = min(1.0, (hi + 1) / rows + BAND_PAD)
     if bottom - top < BAND_MIN_HEIGHT:
