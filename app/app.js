@@ -1948,7 +1948,6 @@ function renderSettings() {
           poolBrowse = res.models || [];
           poolCaps = res.caps || {};
           poolFetched = true;
-          poolFilter = "";
           logLine("ok", `✓ 获取到 ${poolBrowse.length} 个模型`);
           toast(`获取到 ${poolBrowse.length} 个模型`);
         } catch (err) {
@@ -2022,7 +2021,6 @@ function renderSettings() {
         const name = picked || (comboInput ? comboInput.value.trim() : "");
         if (!name) return;
         globalPool[pid] = [...new Set([...(globalPool[pid] || []), name])];
-        poolFilter = "";
         await saveModelsPage();      // auto-save: no separate 保存 button
         drawProviderDetail();
         toast(`已添加 ${name}`);
@@ -2107,7 +2105,6 @@ function renderSettings() {
   let globalPool = {};              // {provider_id: [models]} working copy
   let poolBrowse = [];              // models fetched for the selected provider
   let poolCaps = {};                // model id -> {kind, label, testable}
-  let poolFilter = "";
   let poolFetched = false;          // has 获取模型 run this session
 
   function healthKey(pid, model) { return `${pid || ""}||${model || ""}`; }

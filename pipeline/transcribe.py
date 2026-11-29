@@ -1011,16 +1011,15 @@ def _provider(cfg: dict[str, Any]) -> dict[str, Any]:
     prov = next((p for p in providers if p.get("id") == pid), None)
     if prov is None and providers:
         prov = providers[0]
-    if prov:
-        base = prov.get("base_url", "").rstrip("/")
-        key = prov.get("api_key", "")
-        model = cfg.get("asr_model") or "whisper-1"
-    else:  # legacy flat config
-        base = (cfg.get("asr_base_url") or cfg.get("base_url") or "").rstrip("/")
-        key = cfg.get("asr_api_key") or cfg.get("api_key", "")
-        model = cfg.get("asr_model") or cfg.get("transcribe_model") or "whisper-1"
+    # load_config() migrates a legacy flat config into `providers` on read and
+    # drops the flat keys, so a missing provider here really means "nothing is
+    # configured" — there is no second place to look.
+    prov = prov or {}
+    base = prov.get("base_url", "").rstrip("/")
+    key = prov.get("api_key", "")
+    model = cfg.get("asr_model") or "whisper-1"
 
-    kind = (prov or {}).get("kind") or "openai"
+    kind = prov.get("kind") or "openai"
     if kind == "tencent":
         mode = "tencent"
     elif kind == "doubao":
@@ -1033,13 +1032,13 @@ def _provider(cfg: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "base_url": base, "api_key": key, "model": model,
-        "provider_id": (prov or {}).get("id", ""), "mode": mode,
+        "provider_id": prov.get("id", ""), "mode": mode,
         # Tencent credentials (empty for other kinds)
-        "secret_id": (prov or {}).get("secret_id", ""),
-        "secret_key": (prov or {}).get("secret_key", ""),
-        "app_id": (prov or {}).get("app_id", ""),
-        "region": (prov or {}).get("region", "ap-guangzhou"),
-        "engine": (prov or {}).get("engine", ""),
+        "secret_id": prov.get("secret_id", ""),
+        "secret_key": prov.get("secret_key", ""),
+        "app_id": prov.get("app_id", ""),
+        "region": prov.get("region", "ap-guangzhou"),
+        "engine": prov.get("engine", ""),
     }
 
 

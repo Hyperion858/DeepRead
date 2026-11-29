@@ -398,8 +398,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # global model pool: {provider_id: [models]} — which models of which
     # provider are available at all; the per-role lists pick from this pool
     "global_models": {},
-    # ASR engine: segmented chat transcription
-    "asr_engine": "chat",
     # pipeline tuning
     "ocr_workers": 6,             # concurrent OCR frame recognitions
     "ocr_interval": 1.0,          # silent-stretch sweep interval in seconds
@@ -566,9 +564,6 @@ def _masked_config(cfg: dict[str, Any]) -> dict[str, Any]:
             item["secret_key"] = mask_key(item["secret_key"])
         masked_providers.append(item)
     out["providers"] = masked_providers
-    out["has_key"] = any(
-        p.get("api_key") or p.get("secret_key") for p in cfg.get("providers", [])
-    )
     # capability tags for every model the user has already selected, so the UI
     # can label them on load without re-fetching the provider's model list
     from pipeline.model_kind import classify_many
@@ -1159,7 +1154,6 @@ async def put_config(request: Request):
     for k in ("asr_provider", "chat_provider", "vision_provider", "asr_model", "chat_model", "vision_model",
               "chat_models", "asr_models", "vision_models", "global_models",
               "asr_mode", "public_base_url",
-              "asr_engine",
               "ocr_workers", "ocr_interval", "ocr_bottom_crop", "asr_workers", "translate_workers",
               "ocr_scene_threshold", "ocr_max_frames", "ocr_min_change_gap",
               "cache_enabled",
@@ -1251,63 +1245,6 @@ async def clear_model_health(model: str = "", provider_id: str = ""):
     """Forget failed-model marks (one model, one provider, or everything)."""
     removed = health_mod.clear(model=model, provider_id=provider_id)
     return {"ok": True, "removed": removed, "model_health": health_mod.snapshot()}
-
-
-@app.post("/api/config/test")
-async def test_config(request: Request):
-    """Probe providers: real chat + transcription endpoint checks.
-
-    Body (all optional): {provider_id?, asr_provider?, chat_provider?, asr_model?, chat_model?}
-    """
-    import httpx
-
-    cfg = load_config()
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
-    results = {"transcribe": False, "chat": False, "detail": ""}
-
-    def resolve(group: str):
-        pid = body.get(f"{group}_provider") or body.get("provider_id") or cfg.get(f"{group}_provider")
-        prov = next((p for p in cfg.get("providers", []) if p.get("id") == pid), None)
-        if prov is None and cfg.get("providers"):
-            prov = cfg["providers"][0]
-        return prov
-
-    async with httpx.AsyncClient(timeout=30) as client:
-        chat_prov = resolve("chat")
-        if chat_prov:
-            base = (chat_prov.get("base_url") or "").rstrip("/")
-            headers = {"Authorization": f"Bearer {chat_prov.get('api_key', '')}"}
-            chat_model = body.get("chat_model") or cfg.get("chat_model") or "gpt-4o-mini"
-            try:
-                r = await client.post(
-                    f"{base}/chat/completions", headers=headers,
-                    json={"model": chat_model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1},
-                )
-                results["chat"] = r.status_code == 200
-                if r.status_code != 200:
-                    results["detail"] = f"chat {r.status_code}: {r.text[:200]}"
-            except Exception as exc:  # noqa: BLE001
-                results["detail"] = f"chat: {exc}"
-
-        asr_prov = resolve("asr")
-        if asr_prov:
-            base = (asr_prov.get("base_url") or "").rstrip("/")
-            headers = {"Authorization": f"Bearer {asr_prov.get('api_key', '')}"}
-            try:
-                r = await client.get(f"{base}/models", headers=headers)
-                results["transcribe"] = r.status_code == 200
-                if r.status_code != 200 and not results["detail"]:
-                    results["detail"] = f"asr models {r.status_code}: {r.text[:200]}"
-            except Exception as exc:  # noqa: BLE001
-                if not results["detail"]:
-                    results["detail"] = f"asr: {exc}"
-
-    if not (results["transcribe"] or results["chat"]):
-        raise HTTPException(502, results["detail"] or "连接失败")
-    return results
 
 
 @app.post("/api/config/test_provider")
@@ -1496,8 +1433,6 @@ async def test_model(request: Request):
                                   f"（{body_txt[:150]}）")
                     elif r.status_code == 404:
                         detail = f"HTTP 404：模型不存在或未开通（{r.text[:150]}）"
-                    elif r.status_code == 403:
-                        detail = f"HTTP 403：API Key 无此模型权限（{r.text[:150]}）"
             elif kind == "vision":
                 # 1x1 red pixel PNG
                 png = base64.b64decode(

@@ -17,22 +17,6 @@ import httpx
 from pipeline.transcribe import PipelineCancelled, detect_lang
 
 
-def _chat_provider(cfg: dict[str, Any]) -> tuple[str, str, str]:
-    """Resolve (base_url, api_key, model) for the chat provider."""
-    providers = cfg.get("providers") or []
-    pid = cfg.get("chat_provider")
-    prov = next((p for p in providers if p.get("id") == pid), None)
-    if prov is None and providers:
-        prov = providers[0]
-    if prov:
-        return (prov.get("base_url", "").rstrip("/"), prov.get("api_key", ""),
-                cfg.get("chat_model") or "gpt-4o-mini")
-    # legacy flat config
-    return (cfg.get("chat_base_url") or cfg.get("base_url", "").rstrip("/"),
-            cfg.get("chat_api_key") or cfg.get("api_key", ""),
-            cfg.get("chat_model") or "gpt-4o-mini")
-
-
 # ---- model failover -------------------------------------------------------
 
 # error signatures that mean "this model is dead/over quota" -> try next model.
