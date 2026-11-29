@@ -302,10 +302,9 @@ def detect_caption_changes(
     ``band`` is the auto-detected strip; without it the safe bottom strip is
     used, which still works when a video's captions happen to sit low.
 
-    The pass DECODES THE WHOLE VIDEO and used to run in complete silence —
-    the run log froze at 73% for minutes and looked hung. ffmpeg's
-    ``-progress`` stream is read live here, so the decoded media clock feeds
-    a heartbeat tick every ~2 s.
+    The pass decodes keyframes only (-skip_frame nokey) and streams ffmpeg's
+    ``-progress`` live, so the decoded media clock feeds a heartbeat tick
+    every ~2 s.
 
     Returns change times in seconds (sorted). Any failure (no ffmpeg, broken
     stream, user cancel) yields [] and the caller falls back to the legacy
@@ -313,8 +312,15 @@ def detect_caption_changes(
     """
     vf = (f"{_band_filter(band, tight=True)},scale=320:-2,"
           f"select='gt(scene,{max(0.01, min(threshold, 0.9)):.2f})',showinfo")
-    cmd = ["ffmpeg", "-i", str(media_path), "-vf", vf,
-           "-f", "null", "-nostats", "-progress", "pipe:1", "-"]
+    # -skip_frame nokey: decode I-frames only (~1 per GOP instead of every
+    # frame). The scene score is computed between consecutive pictures that
+    # reach the filter — consecutive keyframes ~7 s apart still light up when
+    # the caption band changed. On the N1 this took a 12:40 video's scan from
+    # ~9 min (22803 frames) to seconds (~108 I-frames); caption switches
+    # mid-GOP are covered by the sampler's 3 s density floor + ASR anchors,
+    # and scene detection is best-effort anyway (failure -> legacy sampler).
+    cmd = ["ffmpeg", "-skip_frame", "nokey", "-i", str(media_path),
+           "-vf", vf, "-f", "null", "-nostats", "-progress", "pipe:1", "-"]
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError:

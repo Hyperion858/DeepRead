@@ -399,7 +399,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # provider are available at all; the per-role lists pick from this pool
     "global_models": {},
     # pipeline tuning
-    "ocr_workers": 6,             # concurrent OCR frame recognitions
+    "ocr_workers": 8,             # concurrent OCR frame recognitions (API-bound; 8 saves ~2 min vs 6)
     "ocr_interval": 1.0,          # silent-stretch sweep interval in seconds
     "asr_workers": 4,             # concurrent ASR segment transcriptions
     "translate_workers": 3,       # concurrent translation batches

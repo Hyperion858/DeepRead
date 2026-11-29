@@ -2320,7 +2320,7 @@ function renderTranscribeSettings() {
             <div class="fbox">
               <div class="fbox-label">OCR 并发数</div>
               <input type="number" id="cfg-ocr-workers" class="fbox-ctl" min="1" max="12">
-              <div class="fbox-desc">每帧图片识别并发（3-8）</div>
+              <div class="fbox-desc">每帧图片识别并发（3-10，默认 8）</div>
             </div>
             <div class="fbox">
               <div class="fbox-label">抽帧方式（影响生成速度）</div>
@@ -2423,7 +2423,7 @@ function renderTranscribeSettings() {
   function visionSectionBody() {
     return {
       ...roleBody("vision"),                                   // may stay empty -> chat fallback
-      ocr_workers: numOf("cfg-ocr-workers", 6),
+      ocr_workers: numOf("cfg-ocr-workers", 8),
       ocr_extract_mode: document.getElementById("cfg-ocr-extract-mode")?.value || "single_pass",
       ocr_extract_threads: numOf("cfg-ocr-extract-threads", 4),
     };
@@ -2867,7 +2867,7 @@ function renderTranscribeSettings() {
         : [cfgCache?.[`${r.key}_model`]].filter(Boolean);
       rolePicked[r.key] = [...models];
     });
-    document.getElementById("cfg-ocr-workers").value = cfgCache.ocr_workers || 6;
+    document.getElementById("cfg-ocr-workers").value = cfgCache.ocr_workers || 8;
     document.getElementById("cfg-ocr-extract-mode").value =
       cfgCache.ocr_extract_mode === "seek" ? "seek" : "single_pass";
     document.getElementById("cfg-ocr-extract-threads").value = cfgCache.ocr_extract_threads || 4;
