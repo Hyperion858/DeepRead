@@ -1,16 +1,15 @@
 """Fuse the ASR transcript with burned/embedded subtitle cues.
 
-Dispatch by cue trust (``fuse``):
-  L1 — a trusted embedded track (``embedded_trust``) IS the sentence
-       timeline; ASR only fills holes;
-  L2 — otherwise cues (OCR / untrusted embedded) provide the slot timeline
-       and ASR sentences snap onto slots by time + text similarity, with an
-       LLM arbiter for the genuinely ambiguous middle band;
-  L3 — no usable cues: pure ASR, fragments already merged into sentences.
+One rule, stated once: **the audio owns the timeline, the captions own the
+words.** ASR decides where each sentence starts and ends (only the audio
+hears the pauses), so no caption may stretch, shrink or delete a sentence.
+Captions — an authored embedded track or burned-in subtitles read by OCR —
+decide the wording, but only where they demonstrably agree with the audio
+(see ``_fuse_asr_anchored``); captions that no sentence claims may fill
+holes in the audio, never overlap it.
 
-The output of every level goes through ``_finalize_results`` (lang re-derive,
-dedupe, ``canonicalize_timeline``) so the A4 gate never sees raw fusion
-residue.
+The output goes through ``_finalize_results`` (lang re-derive, dedupe,
+``canonicalize_timeline``) so the A4 gate never sees raw fusion residue.
 """
 from __future__ import annotations
 
@@ -40,9 +39,59 @@ def _similarity(a: str, b: str) -> float:
 # fusion output authority, highest first (arbitrated = LLM-merged final text)
 _SOURCE_WEIGHT = {"arbitrated": 4, "embedded": 3, "caption": 3, "OCR": 2, "asr": 1}
 
+# A caption with no ASR sentence may fill a hole in the audio, but a hole
+# that wide is a silence, not a missed line: past this the caption is an
+# intertitle and stays out of the transcript.
+HOLE_MAX_GAP = 15.0
+
+# How far a caption may sit from the sentence it transcribes and still be
+# that sentence. Burned subtitles lead or trail the voice as a matter of
+# course — the line appears before it is spoken, or lingers after — so this
+# has to be generous. The old matcher gated candidates on |Δmid| <= 1.5 s,
+# which silently dropped every lagged caption: the sentence then kept the
+# recogniser's wording and the cue was left to "fill a hole" instead.
+LAG_WINDOW = 8.0
+
+# Alignment scoring. A pair must beat "skip both sides", so MATCH_COST is the
+# price of claiming a match; PROXIMITY_WEIGHT only breaks ties between equally
+# similar candidates, and never enough to make a distant weak match win.
+MATCH_COST = 0.18
+PROXIMITY_WEIGHT = 0.12
+SIM_WEIGHT = 0.85
+
+# Below this the cue and the sentence are about different things; the cue
+# stays unclaimed so it may still fill a genuine hole in the audio.
+SIM_FLOOR = 0.4
+
 
 def _source_weight(seg: dict[str, Any]) -> int:
     return _SOURCE_WEIGHT.get(str(seg.get("source", "")), 1)
+
+
+def _is_sentence_like(text: str) -> bool:
+    """A caption that carries speech rather than an overlay.
+
+    Two Latin words or three CJK characters, punctuation ignored. Reads like
+    a low bar, but burned captions on Douyin share the screen with channel
+    handles, "点击关注" cards and OCR slogans, and those must not become
+    sentences.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    if any("\u4e00" <= ch <= "\u9fff" for ch in raw):
+        return len(_norm(raw)) >= 3
+    words = [w for w in re.split(r"\s+", raw) if w.strip(".,!?;:'\"")]
+    return len(words) >= 2 and len(_norm(raw)) >= 6
+
+
+def _is_decorative(seg: dict[str, Any]) -> bool:
+    """Tiny AND brief — the shape of a logo / sponsor card, not an utterance."""
+    try:
+        dur = float(seg.get("end", 0)) - float(seg.get("start", 0))
+    except (TypeError, ValueError):
+        return True
+    return not _is_sentence_like(str(seg.get("text") or "")) and dur < 1.5
 
 
 def canonicalize_timeline(
@@ -109,12 +158,24 @@ def canonicalize_timeline(
                 }
                 out.pop()           # re-compare the merged entry vs the new tail
                 continue
-            # distinct sentences overlapping. A fully-contained entry is a
-            # decorative caption inside a real sentence (observed: a 1 s
-            # "LOGO" frame inside a 30 s spoken sentence) -> drop it; the
-            # container's span is the coverage that the gate measures.
+            # distinct sentences overlapping. A fully-contained entry is
+            # dropped ONLY when it looks like a decorative overlay (logo,
+            # sponsor card): tiny text, on screen for a moment. A real
+            # sentence inside a longer container means the container is a
+            # fused blob — the specific span is the trustworthy one, so the
+            # container is trimmed back and the sentence keeps its place.
+            # (Live regression: a 15 s caption blob swallowed four ASR
+            # sentences, including the sentence the user was looking for.)
             if cur["end"] <= prev["end"]:
-                cur = None
+                if _is_decorative(cur):
+                    cur = None
+                    break
+                trimmed = {**prev, "end": cur["start"]}
+                if trimmed["end"] - trimmed["start"] < 0.2:
+                    out.pop()       # container was decoration itself
+                    continue        # re-compare cur against the new tail
+                out[-1] = trimmed
+                out.append(cur)
                 break
             # partial overlap: trim the boundary of the shorter-text entry
             # (weight as tie-break) — keep the better/longer text
@@ -206,10 +267,14 @@ def embedded_trust(
     asr_count: int = 0,
     media_dur: float = 0.0,
 ) -> bool:
-    """Decide whether an embedded subtitle track may BE the sentence timeline (L1).
+    """Is this embedded track a real subtitle track, or just a few stray cues?
 
-    Five checks, one-vote veto — any violation downgrades fusion to L2/L3
-    where cues only anchor timing instead of carrying sentences:
+    Used for ONE decision now: whether the track is good enough to skip the
+    OCR channel and save every vision call. It does not promote the track to
+    "the sentence timeline" — the audio owns that, always.
+
+    Five checks, one-vote veto — any violation means the track is not a
+    faithful transcription of the speech:
       1. timestamps legal: finite, 0 <= start < end, starts ascending;
       2. every cue is a plausible sentence (4..200 raw chars);
       3. enough cues to cover the speech: >= max(3, 0.15 * asr sentence count);
@@ -304,119 +369,201 @@ def _split_bilingual(text: str) -> tuple[str, str]:
     return main, secondary
 
 
-def _fuse_l1_embedded(
+def _align_cues(
+    asr: list[dict[str, Any]],
+    cues: list[dict[str, Any]],
+) -> tuple[dict[int, tuple[int, float]], float]:
+    """Monotone global alignment of ASR sentences to caption cues.
+
+    Both streams arrive in playback order, so a caption can only belong to a
+    sentence at or after the sentence its predecessor belonged to. That single
+    constraint is what makes this robust to captions that lead or trail the
+    voice: the *order* is still right when the timestamps are not. A
+    Needleman–Wunsch style DP over the similarity matrix enforces it, and lets
+    either side skip freely — one row per sentence the captions missed, one
+    column per cue that is a logo, a title card or simply not speech.
+
+    The old code did the opposite: for each sentence it greedily took the most
+    similar unused cue inside a ±1.5 s window. A caption 2 s out of step fell
+    outside the window (dropped), and a cue that resembled two sentences was
+    grabbed by whichever sentence came first (robbing the second).
+
+    Returns ``{asr_index: (cue_index, similarity)}`` plus the median
+    ``cue_mid - asr_mid`` of the matched pairs, i.e. the track's observed
+    drift. 203 sentences x 41 cues is 8k cells, so this costs microseconds on
+    the N1.
+    """
+    if not asr or not cues:
+        return {}, 0.0
+
+    n, m = len(asr), len(cues)
+    mid = [(float(s["start"]) + float(s["end"])) / 2 for s in asr]
+    cmid = [(float(c["start"]) + float(c["end"])) / 2 for c in cues]
+    spans = [(float(s["start"]), float(s["end"])) for s in asr]
+    cspans = [(float(c["start"]), float(c["end"])) for c in cues]
+
+    # score(i, j) for the pairs geometry allows; everything else is -inf
+    score: dict[tuple[int, int], tuple[float, float]] = {}
+    for i in range(n):
+        s_start, s_end = spans[i]
+        for j in range(m):
+            c_start, c_end = cspans[j]
+            dt = cmid[j] - mid[i]
+            overlaps = min(s_end, c_end) > max(s_start, c_start)
+            if not overlaps and abs(dt) > LAG_WINDOW:
+                continue                    # too far apart to be the same line
+            sim = _similarity(asr[i]["text"], cues[j]["text"])
+            if sim <= SIM_FLOOR:
+                continue
+            prox = max(0.0, 1.0 - abs(dt) / LAG_WINDOW)
+            value = sim * SIM_WEIGHT + PROXIMITY_WEIGHT * prox - MATCH_COST
+            if value > 0:                   # must beat skipping both sides
+                score[(i, j)] = (value, sim)
+
+    # dp[i][j] = best total score using the first i sentences and j cues
+    dp = [[0.0] * (m + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            best = max(dp[i - 1][j], dp[i][j - 1])
+            edge = score.get((i - 1, j - 1))
+            if edge is not None:
+                best = max(best, dp[i - 1][j - 1] + edge[0])
+            dp[i][j] = best
+
+    pairs: dict[int, tuple[int, float]] = {}
+    i, j = n, m
+    while i > 0 and j > 0:
+        edge = score.get((i - 1, j - 1))
+        if edge is not None and abs(dp[i][j] - (dp[i - 1][j - 1] + edge[0])) < 1e-9:
+            pairs[i - 1] = (j - 1, edge[1])
+            i, j = i - 1, j - 1
+        elif dp[i - 1][j] >= dp[i][j - 1]:
+            i -= 1
+        else:
+            j -= 1
+
+    drift = sorted(cmid[j] - mid[i] for i, (j, _sim) in pairs.items())
+    median_drift = drift[len(drift) // 2] if drift else 0.0
+    return pairs, median_drift
+
+
+def _fuse_asr_anchored(
     asr: list[dict[str, Any]],
     cues: list[dict[str, Any]],
     cfg: dict[str, Any] | None,
-    media_dur: float,
-) -> list[dict[str, Any]] | None:
-    """L1: trusted embedded cues ARE the sentences; ASR only fills holes.
-
-    Returns None when the cues leave more than half of the ASR sentences
-    uncovered — the "trusted" track clearly doesn't match the speech, and
-    the caller must fall through to L2 instead of shipping a Swiss cheese.
-    """
-    results: list[dict[str, Any]] = []
-    for cue in cues:
-        results.append({
-            "start": cue["start"],
-            "end": cue["end"],
-            "text": cue["text"],
-            "lang": cue.get("lang") or "en",
-            "source": cue.get("source", "embedded"),
-            "caption_translation": cue.get("caption_translation", ""),
-            "uncertain": False,
-        })
-    # ASR 补洞: a spoken sentence with no overlap on any cue sits in a hole
-    filled = 0
-    for seg in asr:
-        overlapped = any(
-            min(seg["end"], r["end"]) - max(seg["start"], r["start"]) > 0
-            for r in results
-        )
-        if not overlapped:
-            filled += 1
-            results.append({**seg, "source": "asr", "uncertain": False})
-    if asr and filled > len(asr) * 0.5:
-        return None                     # 补洞过半 → cues 与语音脱节，降 L2
-    return results
-
-
-def _fuse_l2_ocr(
-    asr: list[dict[str, Any]],
-    trunk: list[dict[str, Any]],
-    cfg: dict[str, Any] | None,
-    media_dur: float,
 ) -> list[dict[str, Any]]:
-    """L2: cue sequence is the slot timeline; ASR sentences snap onto slots.
+    """The one fusion path: the AUDIO owns the timeline, the CAPTIONS own the words.
 
-    Candidate slots for an ASR sentence: center within 1.5 s of the ASR
-    center OR time overlap > 0.2 s; the best candidate by text similarity
-    wins. Cheap text rules first (sim > 0.75 → trunk text; either side is a
-    strict prefix of the other → the longer text is the true sentence);
-    0.4 < sim <= 0.75 goes to the LLM arbiter; sim <= 0.4 is a weak match —
-    the ASR sentence keeps its own text and timing (uncertain) and consumes
-    NO slot, so decorative captions (sponsor cards, logos) can't eat real
-    sentences. Matched slots always use trunk timing (the cue clock beats
-    ASR's spread estimate) and are consumed so two sentences can't share one.
+    Time axis — every sentence keeps the span the recogniser gave it. ASR is
+    the only channel that hears where speech starts and stops, so a caption
+    may never stretch or shrink it. The previous code let a cue's span
+    overwrite the ASR span; a 15.27 s caption blob then swallowed the four
+    ASR sentences sitting inside it (they were dropped as "contained"), which
+    is how a sentence the recogniser had transcribed perfectly — "I worked
+    for the national union of students" — vanished from the transcript.
+
+    Text — a caption overrides the recogniser only when the two are
+    demonstrably about the same sentence:
+      sim > 0.75        both agree            -> take the caption wording
+      caption ⊃ asr     ASR stopped early     -> take the caption
+      asr ⊃ caption     caption is cut off    -> keep the ASR
+      0.4 < sim <= 0.75 genuinely ambiguous   -> LLM arbiter decides
+      sim <= 0.4        different sentences   -> keep ASR, flag uncertain,
+                                                 leave the cue unclaimed
+    A burned-in caption is machine-read pixels, so it is only trusted as far
+    as it agrees; an authored subtitle track earns the same test rather than
+    a blanket promotion.
+
+    holes — a caption no ASR sentence claims may fill audio the recogniser
+    did not segment: it is trimmed against every ASR span and emitted only if
+    a meaningful remainder survives. Coverage is never thrown away, and
+    speech is never overwritten.
+
+    Which cue belongs to which sentence is decided once, globally, by
+    ``_align_cues`` — order-aware and tolerant of a track that runs ahead of
+    or behind the audio. Matching used to be per-sentence and greedy inside a
+    ±1.5 s window, which is exactly what lost the lagged captions.
     """
-    used: set[int] = set()
     results: list[dict[str, Any]] = []
+    used: set[int] = set()
     ambiguous: list[dict[str, Any]] = []
 
-    for seg in asr:
-        s_mid = (seg["start"] + seg["end"]) / 2
-        best_i, best_sim, best_cue = None, 0.0, None
-        for i, cue in enumerate(trunk):
-            if i in used:
-                continue
-            c_mid = (cue["start"] + cue["end"]) / 2
-            ov = min(seg["end"], cue["end"]) - max(seg["start"], cue["start"])
-            if abs(s_mid - c_mid) > 1.5 and ov <= 0.2:
-                continue
-            sim = _similarity(seg["text"], cue["text"])
-            if sim > best_sim:
-                best_sim, best_i, best_cue = sim, i, cue
-        if best_i is None or best_sim <= 0.4 or best_cue is None:
-            # weak match: keep ASR's own text & timing — never swallow a slot
-            results.append({**seg, "source": "asr", "uncertain": True})
-            continue
+    pairs, drift = _align_cues(asr, cues)
+    if cfg is not None:
+        # out-parameter for the caller's log line — not a config value
+        cfg["_fuse_stats"] = {
+            "sentences": len(asr),
+            "cues": len(cues),
+            "matched": len(pairs),
+            "drift": round(drift, 2),
+            "uncertain": 0,
+        }
+
+    for i, seg in enumerate(asr):
+        slot = {**seg, "source": "asr", "uncertain": True}
+        results.append(slot)
+        hit = pairs.get(i)
+        if hit is None:
+            continue                    # no caption speaks about this line
+        best_i, best_sim = hit
         used.add(best_i)
-        cue = best_cue
+        cue = cues[best_i]
         asr_n, cue_n = _norm(seg["text"]), _norm(cue["text"])
-        timing = {"start": cue["start"], "end": cue["end"]}
-        src = cue.get("source", "OCR")
-        if sim > 0.75:
-            # strong agreement: caption text is human-authored, take it whole
-            results.append({**seg, **timing, "text": cue["text"], "source": src,
-                            "caption_translation": cue.get("caption_translation", ""),
-                            "uncertain": False})
-        elif asr_n and cue_n and asr_n.startswith(cue_n):
-            # caption caught mid-fade / summarizes — ASR is the full sentence
-            results.append({**seg, **timing, "text": seg["text"],
-                            "source": "asr", "uncertain": False})
+        adopt = {
+            "text": cue["text"],
+            "source": cue.get("source", "OCR"),
+            "uncertain": False,
+            "caption_translation": cue.get("caption_translation", ""),
+        }
+        if best_sim > 0.75:
+            slot.update(adopt)
         elif cue_n and asr_n and cue_n.startswith(asr_n) and len(cue_n) > len(asr_n):
-            # ASR missed the tail, the burned caption carries it
-            results.append({**seg, **timing, "text": cue["text"], "source": src,
-                            "caption_translation": cue.get("caption_translation", ""),
-                            "uncertain": False})
+            slot.update(adopt)          # recogniser stopped early, caption is whole
+        elif asr_n and cue_n and asr_n.startswith(cue_n):
+            slot["uncertain"] = False   # caption is cut off, the ASR is whole
         else:
-            # genuinely ambiguous: hand it to the LLM arbiter (batched after
-            # the loop); till then keep ASR text, flagged. NOTE: the arbiter
-            # updates the result DICT OBJECT, not an index — `results` is
-            # re-sorted later, which would invalidate append-time indices.
-            slot = {**seg, **timing, "source": "asr", "uncertain": True}
             ambiguous.append({
                 "asr": seg["text"],
                 "caption": cue["text"],
                 "slot": slot,
-                "seg": {**seg, **timing},
+                "seg": {**seg, "caption_translation": cue.get("caption_translation", "")},
                 "sub_text": cue["text"],
             })
-            results.append(slot)
 
     if ambiguous:
         _arbiter_resolve(ambiguous, results, cfg)
+
+    offsets = [(s["start"], s["end"]) for s in asr]
+    # A caption may only fill a hole INSIDE the speech region — a gap between
+    # spoken sentences. Cards at 0:00 and after the last sentence have no
+    # audio behind them, so they are not sentences, however legible they are.
+    speech_start = min((s["start"] for s in asr), default=0.0)
+    speech_end = max((s["end"] for s in asr), default=0.0)
+    for i, cue in enumerate(cues):
+        if i in used or _is_decorative(cue) or not _is_sentence_like(cue["text"]):
+            continue
+        start, end = float(cue["start"]), float(cue["end"])
+        if start < speech_start - 2.0 or end > speech_end + 2.0:
+            continue
+        for s_start, s_end in offsets:
+            if s_end <= start or s_start >= end:
+                continue
+            if s_start - start >= end - s_end:
+                end = s_start           # speech begins before the cue ends
+            else:
+                start = s_end           # speech ends before the cue starts
+        if end - start < 0.8 or end - start > HOLE_MAX_GAP:
+            continue
+        results.append({
+            "start": start, "end": end, "text": cue["text"],
+            "lang": cue.get("lang") or "en",
+            "source": cue.get("source", "OCR"),
+            "caption_translation": cue.get("caption_translation", ""),
+            "uncertain": True,
+        })
+    stats = (cfg or {}).get("_fuse_stats")
+    if isinstance(stats, dict):
+        stats["uncertain"] = sum(1 for r in results if r.get("uncertain"))
     return results
 
 
@@ -452,17 +599,16 @@ def fuse(
     embedded: list[dict[str, Any]] | None,
     ocr: list[dict[str, Any]] | None,
     cfg: dict[str, Any] | None = None,
-    media_dur: float = 0.0,
-    embedded_trusted: bool | None = None,
 ) -> list[dict[str, Any]]:
-    """Three-channel fusion, dispatched by how much the cue tracks can be
-    trusted (each level falls through to the next when it can't deliver):
+    """Fuse the transcript with whatever caption track exists.
 
-      L1 — embedded track passes ``embedded_trust``: cues ARE the sentences,
-           ASR only fills the holes (> 50% holes → fall through);
-      L2 — OCR/untrusted cues: cue sequence is the slot timeline, ASR snaps
-           onto slots (see ``_fuse_l2_ocr``);
-      L3 — no usable cues: pure ASR, fragments already merged.
+    There is exactly ONE path. The old three-level dispatch (trusted embedded
+    → L1, OCR → L2, nothing → L3) made the caption track the sentence
+    timeline in two of the three levels, and each level dropped text in its
+    own way: L1 emitted every cue, L2 emitted one row per ASR segment and
+    silently deleted the rest. One invariant is easy to hold and impossible
+    to get asymmetrically wrong — the audio owns the timeline, the captions
+    own the words (see ``_fuse_asr_anchored``).
     """
     # normalize + merge ASR fragments first
     asr = merge_asr_fragments(asr_segments or [])
@@ -487,20 +633,13 @@ def fuse(
                 })
         return _finalize_results(results, cfg)
 
-    if embedded_trusted is None:
-        embedded_trusted = embedded_trust(emb_cues, asr_count=len(asr),
-                                          media_dur=media_dur)
-
-    results: list[dict[str, Any]] | None = None
-    if embedded_trusted and emb_cues:
-        results = _fuse_l1_embedded(asr, emb_cues, cfg, media_dur)
-    if results is None:
-        trunk = ocr_cues or emb_cues
-        if trunk:
-            results = _fuse_l2_ocr(asr, trunk, cfg, media_dur)
-        else:
-            # L3: pure ASR — the transcript covers the whole audio
-            results = [{**s, "source": "asr", "uncertain": False} for s in asr]
+    # an authored subtitle track outranks machine-read pixels; the similarity
+    # gate in the fusion decides per sentence whether it is believable
+    cues = emb_cues or ocr_cues
+    if cues:
+        results = _fuse_asr_anchored(asr, cues, cfg)
+    else:
+        results = [{**s, "source": "asr", "uncertain": False} for s in asr]
     return _finalize_results(results, cfg)
 
 

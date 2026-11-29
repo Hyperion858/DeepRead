@@ -401,7 +401,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # pipeline tuning
     "ocr_workers": 6,             # concurrent OCR frame recognitions
     "ocr_interval": 1.0,          # silent-stretch sweep interval in seconds
-    "ocr_bottom_crop": 0.22,      # fraction of frame height kept for captions (bottom strip)
     "asr_workers": 4,             # concurrent ASR segment transcriptions
     "translate_workers": 3,       # concurrent translation batches
     # ASR 提交方式: "segmented" 本地切段直传（兜底模式，默认）；
@@ -1011,9 +1010,9 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
             # 3. OCR burned-in subtitles (video only) — ASR-guided sampling:
             #    one frame per spoken sentence (text cross-check) plus dense
             #    sampling in silent stretches (captions without speech).
-            #    T32: when the embedded track passed embedded_trust it already
-            #    IS the sentence timeline — OCR frames would add vision cost
-            #    for zero fusion value, so skip the channel entirely.
+            #    When an authored track already passed embedded_trust it is the
+            #    better caption source for every sentence, so OCR frames would
+            #    add vision cost for zero fusion value: skip the channel.
             _trust_embedded = False
             if embedded_lines:
                 _trust_embedded = embedded_trust(
@@ -1029,9 +1028,19 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
                     step += 1
                     _ocr_workers = max(1, int(cfg.get("ocr_workers") or 6))
                     _ocr_interval = max(0.5, float(cfg.get("ocr_interval") or 1.0))
-                    _ocr_budget = int(cfg.get("ocr_max_frames") or 80)
+                    # the configured cap can be too sparse for a long video
+                    # (80 frames on 12:40 = one frame every 9.5 s); the floor
+                    # is one frame per 3 s. Both numbers are logged.
+                    _ocr_configured = int(cfg.get("ocr_max_frames") or 80)
+                    _ocr_budget = effective_frame_budget(
+                        float(meta.get("duration") or 0), _ocr_configured)
+                    _ocr_budget_note = (
+                        f"预算 {_ocr_budget} 帧"
+                        + (f"（配置 {_ocr_configured} 帧，按片长补到每 3s 一帧）"
+                           if _ocr_budget > _ocr_configured else "")
+                    )
                     set_stage(cid, "ocr",
-                              f"OCR 识别画面硬字幕…（预算 {_ocr_budget} 帧 · 并发 {_ocr_workers}"
+                              f"OCR 识别画面硬字幕…（{_ocr_budget_note} · 并发 {_ocr_workers}"
                               f" · 静音段每 {_ocr_interval:.1f}s 一帧）", 0.72)
                     try:
                         ocr_lines = extract_ocr_subtitles(
@@ -1051,25 +1060,39 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
                         "progress": 0.9,
                     })
 
-            # 4. fusion (T32/T33: level dispatch — trusted embedded → L1,
-            #    otherwise OCR trunk → L2, no cues → L3 pure ASR)
+            # 4. fusion: the audio owns the timeline, the captions own the
+            #    words (pipeline/align.py::_fuse_asr_anchored). Embedded track
+            #    beats OCR when it exists, so only one cue set is passed in.
             log_event("runtime", f"通道结果：内嵌字幕 {len(embedded_lines)} 条 / OCR {len(ocr_lines)} 条 / ASR {len(asr_segments)} 段",
                       course_id=cid)
             set_stage(cid, "aligning", f"融合 {len(embedded_lines) + len(ocr_lines)} 条字幕 + {len(asr_segments)} 段转写…", 0.9)
-            segments = fuse(asr_segments, embedded_lines, ocr_lines, cfg=cfg,
-                            media_dur=float(meta.get("duration") or 0),
-                            embedded_trusted=_trust_embedded or None)
+            segments = fuse(asr_segments, embedded_lines, ocr_lines, cfg=cfg)
+            # alignment stats: how many cues actually spoke to a sentence, and
+            # how far the caption track drifts from the audio. A large drift
+            # is the first thing to look at when captions "didn't help".
+            _fuse = cfg.get("_fuse_stats") or {}
+            _lag_note = ""
+            if _fuse.get("cues"):
+                _lag_note = (f"，字幕匹配 {_fuse.get('matched', 0)}/{_fuse['cues']} 条"
+                             f"，相对音频中位偏差 {float(_fuse.get('drift') or 0):+.1f}s")
+                log_event("runtime",
+                          f"融合对齐：{_fuse.get('matched', 0)}/{_fuse['cues']} 条字幕对上句子，"
+                          f"中位偏差 {float(_fuse.get('drift') or 0):+.1f}s，"
+                          f"未确定 {_fuse.get('uncertain', 0)} 句",
+                          course_id=cid)
             # T36: fused summary carries the channel output + per-call API
             # records as structured detail (frontend renders it in a dialog)
             append_runlog(cid, {
                 "stage": "fused", "level": "info",
                 "message": (f"融合完成：{len(segments)} 句"
-                            f"（内嵌 {len(embedded_lines)} / OCR {len(ocr_lines)} / ASR {len(asr_segments)}）"),
+                            f"（内嵌 {len(embedded_lines)} / OCR {len(ocr_lines)} / ASR {len(asr_segments)}"
+                            f"{_lag_note}）"),
                 "detail": _capped_detail({
                     "embedded": embedded_lines,
                     "ocr": ocr_lines,
                     "asr": [{"start": s.get("start"), "end": s.get("end"), "text": s.get("text")}
                             for s in asr_segments],
+                    "fuse": _fuse,
                     "api_calls": cfg.get("_call_log") or [],
                 }),
                 "progress": 0.9,
@@ -1145,7 +1168,7 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
 
 
 from pipeline.subtitles import extract_subtitle_channel  # noqa: E402
-from pipeline.ocr import extract_ocr_subtitles  # noqa: E402
+from pipeline.ocr import effective_frame_budget, extract_ocr_subtitles  # noqa: E402
 from pipeline import fetcher  # noqa: E402
 
 
@@ -1248,7 +1271,7 @@ async def put_config(request: Request):
     for k in ("asr_provider", "chat_provider", "vision_provider", "asr_model", "chat_model", "vision_model",
               "chat_models", "asr_models", "vision_models", "global_models",
               "asr_mode", "public_base_url",
-              "ocr_workers", "ocr_interval", "ocr_bottom_crop", "asr_workers", "translate_workers",
+              "ocr_workers", "ocr_interval", "asr_workers", "translate_workers",
               "ocr_scene_threshold", "ocr_max_frames", "ocr_min_change_gap",
               "cache_enabled",
               "backup_enabled", "backup_time", "backup_keep", "backup_include_media"):

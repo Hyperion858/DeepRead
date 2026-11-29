@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -30,6 +31,44 @@ SCENE_THRESHOLD = 0.12      # caption band change sensitivity (0.4 is ffmpeg's
                             # default full-frame scene cut — captions need far less)
 MAX_FRAMES = 80             # hard cap on OCR vision calls per course
 MIN_CHANGE_GAP = 0.8        # scene changes closer than this are one caption event
+# Floor on sampling density, in seconds of media per sampled frame. A burned
+# caption stays on screen ~2-3 s; sampling sparser than this misses whole
+# lines, which the caller reports as "OCR 只识别出 41 条". The configured
+# ocr_max_frames stays the ceiling — this only lifts a budget that is too
+# small for the media length (80 frames for a 12:40 video = one frame every
+# 9.5 s). Both numbers are logged so the effective budget is never a secret.
+MIN_SAMPLE_DENSITY = 3.0
+# A burned caption never sits on screen for a quarter of a minute. Joins that
+# would push a cue past this are refused, so two different lines can't fuse
+# into one 15 s blob (live: a 15.27 s cue holding 6 words).
+MAX_CUE_SPAN = 6.0
+
+# ---- caption band auto-detection -----------------------------------------
+# The fixed "bottom 22%" crop clipped any video whose captions sat higher: a
+# live frame had the Chinese line's top edge at 79% of the frame height, one
+# notch away from being cut, and the English line below it was half-read.
+# The band is found from the pixels themselves, so nothing has to be tuned by
+# hand. Implemented with the ffmpeg already in the image — the runtime ships
+# neither numpy nor Pillow, and pulling in a 20 MB wheel to move a crop box is
+# a bad trade.
+BAND_PROBE_FRAMES = 12      # frames sampled to locate the strip
+BAND_PROBE_WIDTH = 160      # thumbnail width; row resolution ≈ frame_h/this
+BAND_SEARCH_FROM = 0.45     # captions never live above this fraction
+BAND_PAD = 0.012            # pad the detected run so glyph ascenders survive
+BAND_BRIDGE_ROWS = 4        # a two-line subtitle is ONE strip; at 90 rows
+                            # a line gap is 2-4 rows, so bridge that much
+BAND_ROW_FACTOR = 4.0       # a text row is ≥4x the frame's own row texture
+BAND_ROW_FLOOR = 1.5        # absolute floor, so a flat frame's noise is not text
+BAND_MIN_HEIGHT = 0.05      # never hand scene detection a 1-row sliver
+BAND_MAX_HEIGHT = 0.34      # a "caption" taller than a third is a text card
+# Only used when detection finds nothing (no burned-in captions, a talking
+# head with no text, an ffmpeg that refused to hand over a frame). Kept wide
+# on purpose: the cost of reading extra pixels is a slightly bigger image,
+# the cost of clipping a line is a lost sentence.
+FALLBACK_CROP = 0.30
+# Output width ceiling for the cropped caption strip. 960 halved a 1080p
+# frame's glyphs, which is where thin CJK strokes started dissolving.
+FRAME_MAX_WIDTH = 1600
 
 
 def _vision_provider(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -50,27 +89,163 @@ def _vision_provider(cfg: dict[str, Any]) -> dict[str, Any]:
             "model": model}
 
 
+def _gray_frame(media_path: Path, t: float, width: int = BAND_PROBE_WIDTH) -> tuple[bytes, int]:
+    """One frame as raw grey bytes at ``width`` px wide, straight from ffmpeg."""
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-v", "error", "-ss", f"{max(t, 0.0):.3f}", "-i", str(media_path),
+             "-frames:v", "1", "-vf", f"scale={width}:-2,format=gray",
+             "-f", "rawvideo", "-"],
+            capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return b"", width
+    if r.returncode != 0 or len(r.stdout) < width * 8:
+        return b"", width
+    return r.stdout, width
+
+
+def _row_energy(buf: bytes, width: int) -> list[float]:
+    """Per-row horizontal edge energy.
+
+    A caption line is glyph strokes alternating against the background, so its
+    rows produce many large horizontal jumps; a cheek, a jacket or a tree
+    produces a smooth ramp. That difference is what locates the strip.
+    """
+    rows = len(buf) // width
+    energy = [0.0] * rows
+    if rows <= 0 or width < 4:
+        return energy
+    for y in range(rows):
+        base = y * width
+        prev = buf[base]
+        total = 0
+        for x in range(1, width):
+            cur = buf[base + x]
+            total += abs(cur - prev)
+            prev = cur
+        energy[y] = total / (width - 1)
+    return energy
+
+
+def detect_caption_band(
+    media_path: Path,
+    duration: float,
+    progress_cb: Callable[[float, str], None] | None = None,
+) -> tuple[float, float] | None:
+    """Locate the burned-caption strip as ``(top_fraction, height_fraction)``.
+
+    Samples frames across the whole video, scores every row by horizontal edge
+    energy, and keeps the rows that light up in at least half the frames — a
+    caption is present in most frames, a tree is not. Returns None when the
+    evidence is too thin, so the caller can fall back to the safe bottom strip.
+
+    The returned box is the **tight** one (only the rows that lit up). The
+    top edge is the number that matters; see ``_band_filter`` for why callers
+    grow it differently.
+    """
+    if not duration or duration <= 1:
+        return None
+    energies: list[list[float]] = []
+    for i in range(BAND_PROBE_FRAMES):
+        t = duration * (i + 0.5) / BAND_PROBE_FRAMES
+        buf, width = _gray_frame(media_path, t)
+        if not buf:
+            continue
+        energies.append(_row_energy(buf, width))
+        if progress_cb:
+            progress_cb(0.02, f"定位字幕区域…已采样 {len(energies)}/{BAND_PROBE_FRAMES} 帧")
+    if len(energies) < 3:
+        return None
+    rows = min(len(e) for e in energies)
+    if rows < 40:
+        return None
+    votes = [0] * rows
+    for e in energies:
+        ordered = sorted(e[:rows])
+        median = ordered[len(ordered) // 2]
+        # A text row is an order of magnitude above the frame's own texture,
+        # whatever the picture holds or how heavy the glyphs are. A fixed
+        # "+6" bar did not survive contact with real footage: on a bilingual
+        # frame the Chinese line scored 5.3 and fell under a 6.7 bar, so only
+        # the bold Latin line below it was found and the crop cut the Chinese
+        # line away entirely. Scaling off the row median adapts to the frame.
+        threshold = max(median * BAND_ROW_FACTOR, BAND_ROW_FLOOR)
+        for y in range(rows):
+            if e[y] > threshold:
+                votes[y] += 1
+    need = max(2, len(energies) // 2)
+    hits = [y for y in range(int(rows * BAND_SEARCH_FROM), rows) if votes[y] >= need]
+    if not hits:
+        return None
+    # bridge a line gap: a two-line bilingual caption is ONE strip
+    runs: list[list[int]] = []
+    for y in hits:
+        if runs and y - runs[-1][1] <= BAND_BRIDGE_ROWS:
+            runs[-1][1] = y
+        else:
+            runs.append([y, y])
+    lo, hi = max(runs, key=lambda r: r[1] - r[0])
+    top = max(BAND_SEARCH_FROM, lo / rows - BAND_PAD)
+    bottom = min(1.0, (hi + 1) / rows + BAND_PAD)
+    if bottom - top < BAND_MIN_HEIGHT:
+        bottom = min(1.0, top + BAND_MIN_HEIGHT)
+        top = max(0.0, bottom - BAND_MIN_HEIGHT)
+    if bottom - top > BAND_MAX_HEIGHT:
+        top = bottom - BAND_MAX_HEIGHT
+    return round(top, 4), round(bottom - top, 4)
+
+
+def _crop_filter(top: float, height: float) -> str:
+    """ffmpeg crop expression for a band given as height fractions."""
+    return f"crop=iw:ih*{height:.4f}:0:ih*{top:.4f}"
+
+
+def _band_filter(band: tuple[float, float] | None, tight: bool = False) -> str:
+    """Crop expression for the detected band, or the safe bottom strip.
+
+    Two callers want two different boxes and both matter:
+
+    * OCR wants the **generous** box — from the detected top edge all the way
+      down to the frame's bottom. The detector only sees the rows that lit
+      up, so a second caption line a few rows lower (bilingual subs, a
+      two-row wrap) can sit outside the detected run; extending to the edge
+      costs a little extra background and guarantees nothing is clipped. The
+      top edge is the only one worth cutting at, because that is the failure
+      that costs a sentence.
+    * Scene detection wants the **tight** box — it only asks "did the strip
+      change", and a taller crop would fire on a person moving instead.
+    """
+    if not band:
+        return _crop_filter(1.0 - FALLBACK_CROP, FALLBACK_CROP)
+    top, height = band
+    if tight:
+        return _crop_filter(top, height)
+    return _crop_filter(top, 1.0 - top)
+
+
 def detect_caption_changes(
     media_path: Path,
     workdir: Path,
     threshold: float = SCENE_THRESHOLD,
-    crop: float = 0.22,
     progress_cb: Callable[[float, str], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
+    band: tuple[float, float] | None = None,
 ) -> list[float]:
     """Detect caption-band scene changes with ONE ffmpeg pass.
 
-    Crops the bottom caption strip and asks ffmpeg's scene detector when it
-    changes — each hit is a caption appearing/switching/leaving. This turns
-    sampling from a blind fixed grid into "probe every stable stretch's
-    midpoint": the same caption coverage with a fraction of the vision calls.
+    Crops the caption strip and asks ffmpeg's scene detector when it changes —
+    each hit is a caption appearing/switching/leaving. This turns sampling
+    from a blind fixed grid into "probe every stable stretch's midpoint": the
+    same caption coverage with a fraction of the vision calls.
+
+    ``band`` is the auto-detected strip; without it the safe bottom strip is
+    used, which still works when a video's captions happen to sit low.
 
     Returns change times in seconds (sorted). Any failure (no ffmpeg, broken
     stream, user cancel) yields [] and the caller falls back to the legacy
     sampler — scene detection is an optimization, never a hard dependency.
     """
-    crop = max(0.05, min(float(crop or 0.22), 0.5))
-    vf = (f"crop=iw:ih*{crop:.3f}:0:ih*{1 - crop:.3f},scale=320:-2,"
+    vf = (f"{_band_filter(band, tight=True)},scale=320:-2,"
           f"select='gt(scene,{max(0.01, min(threshold, 0.9)):.2f})',showinfo")
     try:
         r = subprocess.run(
@@ -123,6 +298,23 @@ def _fallback_sample_times(duration: float, interval: float,
     return sorted(set(times))
 
 
+def effective_frame_budget(duration: float, configured: int | None) -> int:
+    """Frame budget actually used: never sparser than one frame per
+    ``MIN_SAMPLE_DENSITY`` seconds of media.
+
+    The configured ``ocr_max_frames`` stays the ceiling for normal-length
+    material; it only wins when it is already generous enough. The shipped
+    default (80) on a 12:40 interview means one frame every 9.5 s, which
+    simply cannot see 2-3 s captions — that is why a video full of burned
+    subtitles yielded 41 cues. Both the configured and the effective number
+    reach the run log, so the lift is never silent.
+    """
+    budget = max(10, int(configured or MAX_FRAMES))
+    if duration and duration > 0:
+        budget = max(budget, int(math.ceil(float(duration) / MIN_SAMPLE_DENSITY)))
+    return budget
+
+
 def plan_sample_times_v2(
     duration: float,
     interval: float,
@@ -169,11 +361,39 @@ def plan_sample_times_v2(
         return _fallback_sample_times(duration, interval, speech_spans)
     if len(probes) <= max_frames:
         return probes
-    # over budget: keep every ASR anchor, fill the rest chronologically
-    keep = set(asr_times)
-    quota = max(0, max_frames - len(keep))
-    fill = [t for t in probes if t not in keep][:quota]
-    return sorted(keep | set(fill))[:max_frames]
+    # Over budget: thin BOTH groups out evenly across the whole timeline.
+    # The old code kept every ASR anchor and then sliced `[:max_frames]`,
+    # which did two harmful things: with 203 anchors on a 12:40 video the
+    # fill quota went to 0 (no scene probe survived) and the final slice cut
+    # the anchors chronologically — OCR silently stopped at ~3:44 and the
+    # remaining nine minutes were never looked at. Striding keeps the ASR
+    # cross-check duty (half the budget) without abandoning caption coverage.
+    asr_u = sorted(set(asr_times))
+    stable_u = sorted(set(stable))
+    asr_n = min(len(asr_u), max_frames // 2)
+    stable_n = min(len(stable_u), max_frames - asr_n)
+    asr_n = min(len(asr_u), max_frames - stable_n)   # hand surplus back
+    picked = set(_stride(asr_u, asr_n)) | set(_stride(stable_u, stable_n))
+    if len(picked) < max_frames:                      # a thin group: top up
+        rest = [t for t in probes if t not in picked]
+        picked |= set(_stride(rest, max_frames - len(picked)))
+    return _stride(sorted(picked), max_frames)
+
+
+def _stride(items: list[float], n: int) -> list[float]:
+    """Pick ``n`` items spread evenly over the list, both ends included.
+
+    Sampling the HEAD of a long list is how a budget cap turned into "OCR
+    only covered the first 3 minutes"; an even stride covers the whole film.
+    """
+    if n <= 0 or not items:
+        return []
+    if n >= len(items):
+        return list(items)
+    if n == 1:
+        return [items[len(items) // 2]]
+    step = (len(items) - 1) / (n - 1)
+    return [items[round(i * step)] for i in range(n)]
 
 
 def extract_frames(media_path: Path, workdir: Path,
@@ -181,9 +401,9 @@ def extract_frames(media_path: Path, workdir: Path,
                    progress_cb: Callable[[float, str], None] | None = None,
                    should_cancel: Callable[[], bool] | None = None,
                    speech_spans: list[dict[str, Any]] | None = None,
-                   crop: float = 0.22,
+                   band: tuple[float, float] | None = None,
                    sample_times: list[float] | None = None) -> list[Path]:
-    """Extract bottom-crop frames as jpgs, one ffmpeg seek per sample time.
+    """Extract caption-band frames as jpgs, one ffmpeg seek per sample time.
 
     ``sample_times`` comes from plan_sample_times_v2 (scene-aware) when the
     caller already planned; when omitted the legacy ASR-guided sampler is
@@ -191,6 +411,9 @@ def extract_frames(media_path: Path, workdir: Path,
     sample time and runs forward (~one GOP), instead of decoding the whole
     30fps stream in a single pass. On low-power ARM boxes this cuts a
     760s video's extraction from minutes to well under one minute.
+
+    ``band`` is the auto-detected caption strip; without it the safe bottom
+    strip is used.
     """
     frames_dir = workdir / "ocr_frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
@@ -205,11 +428,16 @@ def extract_frames(media_path: Path, workdir: Path,
         duration = probe_duration(media_path)
         sample_times = _fallback_sample_times(duration or 0.0, interval, speech_spans)
     expected = max(1, len(sample_times))
-    # crop bottom 22% of the frame, full width — where douyin burns subtitles.
+    # Cap the strip at 1600px wide and never upscale: the crop already threw
+    # away everything that is not the caption band, so the whole width budget
+    # goes to the glyphs. At 960 (the old value) a 40px caption stroke arrived
+    # 20px tall and thin strokes of CJK characters started dissolving;
+    # force_original_aspect_ratio=decrease shrinks 1920 to 1600 and leaves a
+    # 640p source alone, without an expression ffmpeg has to parse.
     import concurrent.futures as _futures
 
-    crop = max(0.05, min(float(crop or 0.22), 0.5))
-    vf = f"crop=iw:ih*{crop:.3f}:0:ih*{1 - crop:.3f},scale=960:-2"
+    vf = f"{_band_filter(band)},scale={FRAME_MAX_WIDTH}:{FRAME_MAX_WIDTH}" \
+         f":force_original_aspect_ratio=decrease"
 
     def _grab(i: int) -> int:
         t = sample_times[i]
@@ -217,7 +445,7 @@ def extract_frames(media_path: Path, workdir: Path,
         try:
             r = subprocess.run(
                 ["ffmpeg", "-y", "-ss", f"{t:.3f}", "-i", str(media_path),
-                 "-frames:v", "1", "-vf", vf, "-q:v", "4", str(out)],
+                 "-frames:v", "1", "-vf", vf, "-q:v", "2", str(out)],
                 capture_output=True, timeout=120)
         except subprocess.TimeoutExpired:
             return -1
@@ -262,7 +490,21 @@ def clean_ocr_text(s: str) -> str:
         m = re.search(r"^(?:subtitle|字幕|caption|text)\s*[:：]\s*(.+)$", s, re.S | re.I)
         if m:
             s = m.group(1).strip()
-    return s.strip().strip('"').strip()
+    # The prompt asks for one output line per on-screen line, so a bilingual
+    # frame arrives as two lines. Downstream (cue merging, bilingual splitting)
+    # works on a single string; the words and their order are what matter.
+    s = re.sub(r"[ \t]*\r?\n+[ \t]*", " ", s)
+    return re.sub(r"[ \t]{2,}", " ", s).strip().strip('"').strip()
+
+
+OCR_PROMPT = (
+    "识别图中的字幕文字。\n"
+    "· 按画面上的行逐行输出，一行对应一行，保留原始换行。\n"
+    "· 只输出说话字幕：不要输出台标、账号名、频道号、水印、贴纸文字、"
+    "按钮/界面文字和花字特效。\n"
+    "· 只抄写，不翻译、不纠错、不改标点、不解释。\n"
+    "· 图中没有字幕就输出空字符串。"
+)
 
 
 def ocr_frame(client: httpx.Client, prov: dict[str, Any], img_path: Path) -> str:
@@ -273,10 +515,10 @@ def ocr_frame(client: httpx.Client, prov: dict[str, Any], img_path: Path) -> str
         json={
             "model": prov["model"],
             "messages": [{"role": "user", "content": [
-                {"type": "text", "text": "识别图中字幕文字。只输出字幕原文，没有字幕则输出空字符串，不要解释、不要标点修正。"},
+                {"type": "text", "text": OCR_PROMPT},
                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
             ]}],
-            "max_tokens": 200,
+            "max_tokens": 300,
             "temperature": 0,
         },
         timeout=httpx.Timeout(connect=15, read=90, write=30, pool=15),
@@ -290,9 +532,31 @@ def _norm(s: str) -> str:
     return re.sub(r"[\s。．.,，、!！?？;；:：'\"「」『』()（）\[\]]+", "", s)
 
 
+def _join_caption(prev: str, nxt: str) -> str:
+    """Concatenate two caption fragments of ONE sentence.
+
+    Burned captions break mid-sentence ("...about mindset" / "that won't cost
+    me much"), so the seam needs a space in Latin script. The old code glued
+    them verbatim, and live transcripts carried the scar: "mindsetthat",
+    "domotivation", "personlove", "jobyou'll". CJK needs no space.
+    """
+    left = prev.rstrip("。，,．.？！?!；;：:…")
+    left = left.rstrip()
+    right = nxt.lstrip()
+    if not left:
+        return right
+    if not right:
+        return left
+    if (left[-1].isascii() and left[-1].isalnum()
+            and right[0].isascii() and right[0].isalnum()):
+        return f"{left} {right}"
+    return left + right
+
+
 def merge_cues(frame_texts: list[tuple[float, str]], interval: float,
                min_chars: int = 1,
-               change_times: list[float] | None = None) -> list[dict[str, Any]]:
+               change_times: list[float] | None = None,
+               max_span: float = MAX_CUE_SPAN) -> list[dict[str, Any]]:
     """Merge consecutive identical/overlapping captions into timed cues.
 
     frame_texts: [(t_seconds, text)] ordered by time. A caption that starts at
@@ -301,6 +565,15 @@ def merge_cues(frame_texts: list[tuple[float, str]], interval: float,
     to the actual change near the frame; without them the half-interval
     approximation is used (start at t_k - interval/2, end at
     t_next_change + interval/2).
+
+    Two guards learned from live data:
+      * a join of two DIFFERENT captions is refused once the cue would pass
+        ``max_span`` — otherwise a paragraph of consecutive lines fuses into
+        one blob (observed: a 15.27 s cue whose text is a 6-word question);
+      * each cue's start is clamped to the previous cue's end — the
+        half-interval approximations overlapped every neighbouring pair by
+        ~0.5 s, which the timeline validator then "fixed" by trimming or
+        dropping real lines.
     """
     changes = sorted(set(change_times or []))
 
@@ -326,6 +599,13 @@ def merge_cues(frame_texts: list[tuple[float, str]], interval: float,
         return t + interval
 
     cues: list[dict[str, Any]] = []
+
+    def _push(text: str, start: float, end: float) -> None:
+        """Append a cue, never letting it start before the previous one ends."""
+        if cues:
+            start = max(start, cues[-1]["end"])
+        cues.append(_mk_cue(text, start, end))
+
     cur_text, cur_start, last_seen = None, None, None
     for t, text in frame_texts:
         text = text.strip()
@@ -337,18 +617,20 @@ def merge_cues(frame_texts: list[tuple[float, str]], interval: float,
             last_seen = t
             continue
         # caption switch: if the new caption starts where the old one ended
-        # (a long sentence split across two frames), join instead of cut
+        # (a long sentence split across two frames), join instead of cut —
+        # but never past max_span, or consecutive lines fuse into one blob
         if (norm and cur_text is not None and last_seen is not None
                 and abs(t - last_seen) <= interval + 0.01
-                and _is_continuation(cur_text, text)):
-            cur_text = cur_text.rstrip("。，,．.？！?!；;：:…") + text.lstrip()
+                and _is_continuation(cur_text, text)
+                and (t + interval) - cur_start <= max_span):
+            cur_text = _join_caption(cur_text, text)
             last_seen = t
             continue
         if cur_text is not None and _norm(cur_text):
-            cues.append(_mk_cue(cur_text, _snap_start(cur_start), _snap_end(last_seen)))
+            _push(cur_text, _snap_start(cur_start), _snap_end(last_seen))
         cur_text, cur_start, last_seen = (text if norm else None), t, t
     if cur_text is not None and _norm(cur_text):
-        cues.append(_mk_cue(cur_text, _snap_start(cur_start), _snap_end(last_seen)))
+        _push(cur_text, _snap_start(cur_start), _snap_end(last_seen))
     return [c for c in cues if len(_norm(c["text"])) >= min_chars]
 
 
@@ -359,7 +641,8 @@ def _mk_cue(text: str, start: float, end: float) -> dict[str, Any]:
     return {"start": start, "end": end, "text": text, "lang": detect_lang(text)}
 
 
-def merge_fragments(cues: list[dict[str, Any]], min_len: int = 14) -> list[dict[str, Any]]:
+def merge_fragments(cues: list[dict[str, Any]], min_len: int = 14,
+                    max_span: float = MAX_CUE_SPAN) -> list[dict[str, Any]]:
     """Post-merge: short cues (fragments left by frame sampling, e.g. 'quick',
     'm on a Friday') are absorbed into the neighbor they continue."""
     if not cues:
@@ -372,8 +655,9 @@ def merge_fragments(cues: list[dict[str, Any]], min_len: int = 14) -> list[dict[
         gap = c["start"] - prev["end"]
         # either side is short, they are temporally adjacent, and text continues
         if (gap <= 3.0 and (len(prev_n) <= min_len or len(cur_n) <= min_len)
-                and _is_continuation(prev["text"], c["text"])):
-            prev["text"] = prev["text"].rstrip("。，,．.？！?!；;：:…") + c["text"].lstrip()
+                and _is_continuation(prev["text"], c["text"])
+                and max(prev["end"], c["end"]) - prev["start"] <= max_span):
+            prev["text"] = _join_caption(prev["text"], c["text"])
             prev["end"] = max(prev["end"], c["end"])
         else:
             out.append(dict(c))
@@ -455,17 +739,19 @@ def _extract_ocr_subtitles_inner(
     speech_spans: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     duration = probe_duration(media_path)
-    crop = float(cfg.get("ocr_bottom_crop") or 0.22)
     # B5 result cache: the whole vision pass is keyed on media content +
     # provider/model/sampling params; a re-generate with unchanged settings
-    # skips every vision call.
+    # skips every vision call. The band is derived from the media itself, so
+    # "auto" is a sufficient key — no need to pay for detection before the
+    # lookup.
     cache_key = None
     if cfg.get("cache_enabled", True):
         try:
             from pipeline import cache as cache_mod
             cache_key = cache_mod.make_key(media_path, {
                 "kind": "ocr", "provider": prov.get("base_url", ""),
-                "model": prov.get("model", ""), "crop": crop,
+                "model": prov.get("model", ""),
+                "band": "auto", "fallback": FALLBACK_CROP,
                 "interval": interval,
                 "threshold": float(cfg.get("ocr_scene_threshold") or 0.12),
             })
@@ -477,14 +763,25 @@ def _extract_ocr_subtitles_inner(
         except Exception:  # noqa: BLE001 — cache must never break OCR
             cache_key = None
 
+    # locate the caption strip from the pixels; nothing to configure by hand
+    band = detect_caption_band(media_path, duration or 0.0, progress_cb)
+    if progress_cb:
+        if band:
+            progress_cb(0.03, "字幕区域已定位：裁切画面 "
+                             f"{band[0] * 100:.0f}% 以下（检测到字幕行在 "
+                             f"{band[0] * 100:.0f}%–{(band[0] + band[1]) * 100:.0f}%）")
+        else:
+            progress_cb(0.03, "未识别到稳定字幕带，回退画面底部 "
+                             f"{FALLBACK_CROP * 100:.0f}%")
+
     # scene detection: caption-band changes in ONE ffmpeg pass
     scene_threshold = float(cfg.get("ocr_scene_threshold") or 0.12)
-    max_frames = max(10, int(cfg.get("ocr_max_frames") or MAX_FRAMES))
+    max_frames = effective_frame_budget(duration or 0.0, cfg.get("ocr_max_frames"))
     min_change_gap = float(cfg.get("ocr_min_change_gap") or MIN_CHANGE_GAP)
     change_times: list[float] = []
     try:
         change_times = detect_caption_changes(
-            media_path, course_dir, threshold=scene_threshold, crop=crop,
+            media_path, course_dir, threshold=scene_threshold, band=band,
             progress_cb=progress_cb, should_cancel=should_cancel)
     except PipelineCancelled:
         raise
@@ -497,7 +794,7 @@ def _extract_ocr_subtitles_inner(
                             interval=interval, progress_cb=progress_cb,
                             should_cancel=should_cancel,
                             speech_spans=speech_spans,
-                            crop=crop,
+                            band=band,
                             sample_times=sample_times)
     if not frames:
         return []
@@ -579,6 +876,7 @@ def _extract_ocr_subtitles_inner(
         log_list.append({
             "stage": "ocr", "model": prov.get("model", ""),
             "frames": len(entries), "cues": len(cues),
+            "band": list(band) if band else "fallback",
             "frame_times": [round(t, 1) for t in sample_times],
         })
     # B5: store the vision result in the cache (best-effort)

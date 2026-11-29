@@ -251,3 +251,19 @@ def test_model_free_asr_save_survives_the_new_rules(app_api):
     assert cfg["asr_models"] == []
     assert cfg["asr_model"] == ""
     assert DOUBAO["kind"] == "doubao"        # imported shape stays intact
+
+
+def test_caption_crop_is_not_a_setting_any_more(app_api):
+    """The caption strip is auto-detected, so the old knob is gone for good.
+
+    It used to be a hand-tuned "bottom N% of the frame" value, which clipped
+    every video whose captions sat higher. A leftover value from an old
+    config.json must not come back either — nothing reads it.
+    """
+    client, server = app_api
+    assert "ocr_bottom_crop" not in server.DEFAULT_CONFIG
+
+    resp = client.put("/api/config", json={"ocr_bottom_crop": 0.45})
+    assert resp.status_code == 200, resp.text
+    assert "ocr_bottom_crop" not in _stored(server)
+    assert "ocr_bottom_crop" not in client.get("/api/config").json()

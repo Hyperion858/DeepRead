@@ -1835,21 +1835,25 @@ function renderSettings() {
             ${[
               // free tier first (the 10h/month grant only covers 基础版 engines),
               // then the 大模型版 ones which are billed per audio second.
+              // Inside each group the best English engine leads: this app is
+              // mostly used on English material, and 16k_en is the dedicated
+              // English model — 中英粤混合 (16k_zh-PY) is a compromise that
+              // garbles English homophones.
               // Short labels on purpose: the free-quota hours are spelled out in
               // the hint below, repeating them here overflowed the narrow
               // three-column layout. Nothing is preselected: the engine decides
               // whether the free grant applies, so it must be an explicit choice.
-              ["16k_zh-PY", "中英粤混合 · 基础版 · 免费"],
               ["16k_en", "英语 · 基础版 · 免费"],
+              ["16k_zh-PY", "中英粤混合 · 基础版 · 免费"],
               ["16k_zh", "普通话 · 基础版 · 免费"],
+              ["16k_en_large", "英语大模型 · 大模型版 · 收费"],
               ["16k_zh_en_2.0", "中英大模型 2.0 · 大模型版 · 收费"],
               ["16k_zh_en", "中英大模型 1.0 · 大模型版 · 收费"],
-              ["16k_en_large", "英语大模型 · 大模型版 · 收费"],
               ["16k_multi_lang", "多语种 · 大模型版 · 收费"],
             ].map(([v, label]) =>
               `<option value="${v}"${p.engine === v ? " selected" : ""}>${label}</option>`).join("")}
           </select></div>
-        <div class="mp-hint">ⓘ 每月赠送 10 小时免费额度，仅基础版引擎可用（16k_zh-PY / 16k_en / 16k_zh）；大模型版按量计费、不含免费额度。识别引擎与地域都要你自己选，没选就转写会直接报错，不会自动套用默认值。切段直传走数据直传（≤3.6MB/段）；「整段 URL 识别」模式则给腾讯一个带签名的临时下载地址，无大小上限。</div>
+        <div class="mp-hint">ⓘ 每月赠送 10 小时免费额度，仅基础版引擎可用（16k_en / 16k_zh-PY / 16k_zh）；大模型版按量计费、不含免费额度。纯英语内容选 <b>16k_en</b> 最准；中英混说才选 16k_zh-PY。识别引擎与地域都要你自己选，没选就转写会直接报错，不会自动套用默认值。切段直传走数据直传（≤3.6MB/段）；「整段 URL 识别」模式则给腾讯一个带签名的临时下载地址，无大小上限。</div>
         ` : isDoubao ? `
         <div class="form-row"><label>API Key</label>
           <input class="p-key" type="password" value="${esc(p.api_key)}" placeholder="火山引擎 API Key（新版鉴权只填此项）"></div>
@@ -2266,9 +2270,8 @@ function renderTranscribeSettings() {
               <select id="tr-prov-vision" class="fbox-ctl"></select>
             </div>
             <div class="fbox">
-              <div class="fbox-label">字幕区域高度</div>
-              <input type="number" id="cfg-ocr-crop" class="fbox-ctl" min="0.05" max="0.5" step="0.01">
-              <div class="fbox-desc">画面底部保留比例，字幕不在底部时调大（0.05-0.5）</div>
+              <div class="fbox-label">字幕区域</div>
+              <div class="fbox-desc">自动识别：生成课程时按画面像素定位字幕条（字幕偏上、双语两行、无字幕都能适配），无需手动设置。定位失败时回退到画面底部 30%。</div>
             </div>
             <div class="fbox">
               <div class="fbox-label">OCR 并发数</div>
@@ -2319,10 +2322,6 @@ function renderTranscribeSettings() {
   function numOf(id, dflt) {
     return parseInt(document.getElementById(id)?.value, 10) || dflt;
   }
-  function floatOf(id, dflt) {
-    const v = parseFloat(document.getElementById(id)?.value);
-    return Number.isFinite(v) ? v : dflt;
-  }
 
   /** Provider + ordered model list for one role, model-free kinds forced empty. */
   function roleBody(role) {
@@ -2347,7 +2346,6 @@ function renderTranscribeSettings() {
     return {
       ...roleBody("vision"),                                   // may stay empty -> chat fallback
       ocr_workers: numOf("cfg-ocr-workers", 6),
-      ocr_bottom_crop: floatOf("cfg-ocr-crop", 0.22),
     };
   }
   function chatSectionBody() {
@@ -2760,7 +2758,6 @@ function renderTranscribeSettings() {
         : [cfgCache?.[`${r.key}_model`]].filter(Boolean);
       rolePicked[r.key] = [...models];
     });
-    document.getElementById("cfg-ocr-crop").value = cfgCache.ocr_bottom_crop || 0.22;
     document.getElementById("cfg-ocr-workers").value = cfgCache.ocr_workers || 6;
     document.getElementById("cfg-asr-workers").value = cfgCache.asr_workers || 4;
     document.getElementById("cfg-tr-workers").value = cfgCache.translate_workers || 3;

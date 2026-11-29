@@ -58,7 +58,7 @@ class TestDetectCaptionChanges:
         with patch.object(subprocess, "run", run):
             assert ocr.detect_caption_changes(tmp_path / "v.mp4", tmp_path) == []
 
-    def test_vf_carries_threshold_and_crop(self, tmp_path: Path):
+    def test_vf_uses_detected_band(self, tmp_path: Path):
         captured: dict = {}
 
         def run(cmd, *a, **kw):
@@ -70,11 +70,28 @@ class TestDetectCaptionChanges:
 
         with patch.object(subprocess, "run", run):
             ocr.detect_caption_changes(tmp_path / "v.mp4", tmp_path,
-                                       threshold=0.3, crop=0.25)
+                                       threshold=0.3, band=(0.70, 0.14))
         vf = captured["cmd"][captured["cmd"].index("-vf") + 1]
         assert "gt(scene,0.30)" in vf
-        assert "ih*0.750" in vf           # crop=0.25 → y offset at 1-0.25
-        assert "crop=iw:ih*0.250" in vf
+        # scene detection uses the TIGHT box: it only asks "did the strip
+        # change", and a frame-tall crop would fire on a person moving
+        assert "crop=iw:ih*0.1400:0:ih*0.7000" in vf
+
+    def test_vf_falls_back_to_bottom_strip(self, tmp_path: Path):
+        captured: dict = {}
+
+        def run(cmd, *a, **kw):
+            captured["cmd"] = cmd
+            r = subprocess.CompletedProcess(cmd, 0)
+            r.stdout = b""
+            r.stderr = b""
+            return r
+
+        with patch.object(subprocess, "run", run):
+            ocr.detect_caption_changes(tmp_path / "v.mp4", tmp_path)
+        vf = captured["cmd"][captured["cmd"].index("-vf") + 1]
+        fallback = ocr.FALLBACK_CROP
+        assert f"crop=iw:ih*{fallback:.4f}:0:ih*{1 - fallback:.4f}" in vf
 
     def test_cancel_raises(self, tmp_path: Path):
         from pipeline.transcribe import PipelineCancelled

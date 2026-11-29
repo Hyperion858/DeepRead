@@ -95,7 +95,7 @@ def _frontend_body(asr_provider: str, **overrides) -> dict:
         "chat_models": ["qwen-plus"], "asr_models": [], "vision_models": [],
         "chat_provider": "op1", "asr_provider": asr_provider,
         "vision_provider": "op1",
-        "ocr_workers": 6, "ocr_bottom_crop": 0.22, "asr_workers": 4,
+        "ocr_workers": 6, "asr_workers": 4,
         "translate_workers": 3, "asr_mode": "segmented", "public_base_url": "",
         "chat_model": "qwen-plus", "asr_model": "", "vision_model": "",
     }

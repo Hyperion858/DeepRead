@@ -1,0 +1,181 @@
+"""Auto-detected caption band.
+
+The fixed "bottom 22%" crop clipped any video whose captions sat higher — a
+live frame had a Chinese caption line at 79% of the frame height, one notch
+away from being cut, and the English line under it was half-read. The band is
+now found from the pixels, so these tests pin the detector's contract instead
+of a hand-tuned crop value.
+
+No ffmpeg here: ``_gray_frame`` is stubbed with synthetic grey buffers.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import patch
+
+from pipeline import ocr
+
+
+def _frame(width: int, rows: int, text_rows: range | tuple[int, int]) -> bytes:
+    """Grey frame: flat background, high-frequency stripes on ``text_rows``."""
+    lo, hi = (text_rows.start, text_rows.stop) if isinstance(text_rows, range) else text_rows
+    buf = bytearray()
+    for y in range(rows):
+        if lo <= y < hi:
+            # alternating black/white = glyph strokes
+            buf.extend((255 if x % 2 else 0) for x in range(width))
+        else:
+            # smooth ramp = skin, jacket, sky
+            buf.extend(40 + (x * 30 // width) for x in range(width))
+    return bytes(buf)
+
+
+def _frame_two_lines(width: int, rows: int,
+                     weak: tuple[int, int], strong: tuple[int, int]) -> bytes:
+    """Two caption lines of very different stroke weight.
+
+    ``weak`` is a thin-stroke line (low grey contrast), ``strong`` a bold one.
+    This mirrors the real bilingual frame that broke the first threshold: the
+    Chinese line scored 5.3 while the bold Latin line below it scored 9.1.
+    """
+    def row(y: int) -> bytes:
+        if weak[0] <= y < weak[1]:
+            return bytes(100 if x % 2 else 105 for x in range(width))   # energy 5
+        if strong[0] <= y < strong[1]:
+            return bytes(255 if x % 2 else 0 for x in range(width))     # energy 255
+        return bytes(40 + (x * 30 // width) for x in range(width))      # energy ~0.2
+
+    return b"".join(row(y) for y in range(rows))
+
+
+def _stub_frames(text_rows, rows=100, width=ocr.BAND_PROBE_WIDTH, y0_frac=None):
+    """Patch _gray_frame so every probe returns the same striped frame."""
+    calls: list[float] = []
+
+    def fake(media_path, t, width_=ocr.BAND_PROBE_WIDTH):
+        calls.append(t)
+        lo, hi = text_rows
+        return _frame(width_, rows, (lo, hi)), width_
+
+    return fake, calls
+
+
+class TestDetectCaptionBand:
+    def test_finds_low_strip(self, tmp_path: Path):
+        # captions at 78%–88% of the frame — the live failure this fixes
+        fake, _ = _stub_frames((78, 88))
+        with patch.object(ocr, "_gray_frame", fake):
+            band = ocr.detect_caption_band(tmp_path / "v.mp4", 600.0)
+        assert band is not None
+        top, height = band
+        assert 0.75 <= top <= 0.79
+        assert 0.09 <= height <= 0.15
+        # the strip must actually cover the glyph rows
+        assert top <= 0.78 and top + height >= 0.88
+    def test_finds_high_strip(self, tmp_path: Path):
+        # the exact symptom from the screenshot: captions well above the
+        # bottom fifth of the frame
+        fake, _ = _stub_frames((52, 62))
+        with patch.object(ocr, "_gray_frame", fake):
+            band = ocr.detect_caption_band(tmp_path / "v.mp4", 600.0)
+        assert band is not None
+        top, height = band
+        assert 0.50 <= top <= 0.53
+        assert top + height >= 0.62
+
+    def test_two_line_caption_is_one_strip(self, tmp_path: Path):
+        # bilingual captions: two lines with a one-row gap must not split
+        fake, _ = _stub_frames((76, 80))
+        with patch.object(ocr, "_gray_frame", fake):
+            loose = ocr.detect_caption_band(tmp_path / "v.mp4", 60.0)
+        fake2, _ = _stub_frames((76, 82))
+        with patch.object(ocr, "_gray_frame", fake2):
+            tight = ocr.detect_caption_band(tmp_path / "v.mp4", 60.0)
+        assert loose is not None and tight is not None
+        assert abs(loose[0] - tight[0]) < 0.02
+
+    def test_thin_line_above_bold_line_keeps_both(self, tmp_path: Path):
+        """The real bilingual failure: a fixed threshold found only the bold
+        line, and the crop then cut the thin line away entirely."""
+        frame = _frame_two_lines(ocr.BAND_PROBE_WIDTH, 100,
+                                 weak=(68, 71), strong=(74, 77))
+
+        def fake(media_path, t, width_=ocr.BAND_PROBE_WIDTH):
+            return frame, width_
+
+        with patch.object(ocr, "_gray_frame", fake):
+            band = ocr.detect_caption_band(tmp_path / "v.mp4", 60.0)
+        assert band is not None
+        top, height = band
+        # the box must start at the thin line, not at the bold one
+        assert top <= 0.68
+        assert top + height >= 0.77
+
+    def test_no_captions_returns_none(self, tmp_path: Path):
+        # a talking head with no burned-in text: every row stays below noise
+        def fake(media_path, t, width_=ocr.BAND_PROBE_WIDTH):
+            buf = bytearray()
+            for _y in range(100):
+                buf.extend(40 + (x * 30 // width_) for x in range(width_))
+            return bytes(buf), width_
+
+        with patch.object(ocr, "_gray_frame", fake):
+            assert ocr.detect_caption_band(tmp_path / "v.mp4", 600.0) is None
+
+    def test_too_few_frames_returns_none(self, tmp_path: Path):
+        with patch.object(ocr, "_gray_frame", lambda *a, **k: (b"", ocr.BAND_PROBE_WIDTH)):
+            assert ocr.detect_caption_band(tmp_path / "v.mp4", 600.0) is None
+
+    def test_zero_duration_returns_none(self, tmp_path: Path):
+        assert ocr.detect_caption_band(tmp_path / "v.mp4", 0.0) is None
+
+    def test_probes_spread_across_whole_video(self, tmp_path: Path):
+        fake, calls = _stub_frames((78, 88))
+        with patch.object(ocr, "_gray_frame", fake):
+            ocr.detect_caption_band(tmp_path / "v.mp4", 600.0)
+        assert len(calls) == ocr.BAND_PROBE_FRAMES
+        assert calls[0] < 60 and calls[-1] > 540      # not all from the opening
+
+    def test_height_clamped(self, tmp_path: Path):
+        # an absurdly tall "caption" (a full-frame text card) must not eat the
+        # whole frame: BAND_MAX_HEIGHT caps it
+        fake, _ = _stub_frames((50, 99))
+        with patch.object(ocr, "_gray_frame", fake):
+            band = ocr.detect_caption_band(tmp_path / "v.mp4", 600.0)
+        assert band is not None
+        assert band[1] <= ocr.BAND_MAX_HEIGHT + 1e-6
+        fake, _ = _stub_frames((97, 98))
+        with patch.object(ocr, "_gray_frame", fake):
+            thin = ocr.detect_caption_band(tmp_path / "v.mp4", 600.0)
+        assert thin is not None
+        assert thin[1] >= ocr.BAND_MIN_HEIGHT - 1e-6
+
+
+class TestBandFilter:
+    def test_tight_box_keeps_detected_rows(self):
+        got = ocr._band_filter((0.70, 0.14), tight=True)
+        assert got == "crop=iw:ih*0.1400:0:ih*0.7000"
+
+    def test_ocr_box_reaches_frame_bottom(self):
+        # the second caption line may sit below the detected run; the OCR crop
+        # must never end above the frame edge or it clips that line away
+        got = ocr._band_filter((0.70, 0.14))
+        assert got == "crop=iw:ih*0.3000:0:ih*0.7000"
+
+    def test_ocr_box_is_never_shorter_than_detected(self):
+        for top, height in ((0.50, 0.10), (0.80, 0.20), (0.45, 0.34)):
+            expr = ocr._band_filter((top, height))
+            grown = float(expr.split("ih*")[1].split(":")[0])
+            assert grown >= height
+            assert abs((top + grown) - 1.0) < 1e-3
+
+    def test_missing_band_falls_back(self):
+        for tight in (True, False):
+            got = ocr._band_filter(None, tight=tight)
+            assert f"ih*{ocr.FALLBACK_CROP:.4f}" in got
+            assert f"ih*{1 - ocr.FALLBACK_CROP:.4f}" in got
+
+    def test_fallback_is_generous(self):
+        # the fallback exists for "couldn't detect"; clipping a line there
+        # would silently lose a sentence, so it must not be narrow
+        assert ocr.FALLBACK_CROP >= 0.25
