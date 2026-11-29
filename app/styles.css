@@ -276,7 +276,9 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
 /* transcribe settings: one boxed field per config option */
 .fbox-stack {
   display: grid; gap: 10px; align-items: start;
-  grid-template-columns: repeat(auto-fill, minmax(min(270px, 100%), 1fr));
+  /* a box is never wider than the 420px control cap, so box and control stay aligned */
+  grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 420px));
+  justify-content: start;
 }
 .fbox {
   background: var(--bg); border: 1px solid var(--line);
@@ -284,10 +286,11 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
 }
 .fbox-wide { grid-column: 1 / -1; }
 .fbox-label { font-size: 12.5px; font-weight: 600; color: var(--ink); margin-bottom: 6px; }
-.fbox-desc { font-size: 11.5px; line-height: 1.55; color: var(--ink-3); margin-top: 6px; }
+.fbox-desc { font-size: 11.5px; line-height: 1.55; color: var(--ink-3); margin-top: 6px; max-width: 68ch; }
 .fbox .fbox-ctl { display: block; width: 100%; max-width: 420px; }
 .fbox .fbox-ctl.fbox-ctl-num { max-width: 96px; }
 .fbox .mp-slot { margin-bottom: 0; }
+.fbox .mp-combo { max-width: 420px; }
 .fbox .mp-item { background: var(--panel); }
 .fbox .mp-empty { padding: 0; }
 

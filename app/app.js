@@ -2190,7 +2190,7 @@ function renderTranscribeSettings() {
             <div class="fbox">
               <div class="fbox-label">识别模式</div>
               <select id="tr-asr-mode" class="fbox-ctl"></select>
-              <div class="fbox-desc">切段直传：音频在本地切小段逐段转写，可多选模型按顺序 failover。整段 URL 识别：把整段录音的公网下载地址交给云厂商识别，无大小上限、整段一次出时间戳；整段失败会自动降级回切段。</div>
+              <div class="fbox-desc">切段直传可多选模型按顺序 failover；整段 URL 识别无大小上限，整段失败会自动降级回切段。</div>
             </div>
             <div class="fbox">
               <div class="fbox-label">公网回调域名</div>
