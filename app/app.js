@@ -2184,53 +2184,197 @@ function renderTranscribeSettings() {
       <h1>转写设置</h1>
       <section class="set-main">
 
-        <div class="cfg-card">
+        <div class="cfg-card" data-sec="asr">
           <div class="cfg-card-head"><span class="cfg-card-title">🎙 语音转写</span></div>
-          <div class="form-row"><label>识别模式</label>
-            <select id="tr-asr-mode">
-              <option value="segmented">切段直传（兜底模式 · 默认）</option>
-              <option value="filetrans">整段 URL 识别（腾讯云 filetrans / 豆包，需公网回调域名）</option>
-            </select></div>
-          <div class="mp-hint" style="margin:4px 0 12px" id="tr-asr-mode-hint">切段直传：音频在本地切小段逐段转写，可多选模型按顺序 failover，后续 OCR / 翻译 / 精讲流程完全相同。整段 URL 识别：把整段录音的公网下载地址（带签名临时 token，1 小时有效）交给云厂商的录音文件识别，无大小上限、整段一次出时间戳；整段失败时腾讯云会自动降级回切段兜底模式。</div>
-          <div class="form-row"><label>公网回调域名（filetrans 需要）</label>
-            <input id="tr-public-url" placeholder="https://你的主机名.ts.net（Tailscale Funnel 地址，需能从公网访问本服务）"></div>
-          <div class="form-row"><label>语音转写用哪个 API 提供商</label><select id="tr-prov-asr"></select></div>
-          <div class="mp-slot" id="tr-mp-asr"></div>
-          <div class="tune-row" style="margin-top:10px">
-            <div class="tune-label">转写并发数：<small>切段兜底模式的分段转写并发（2-6），整段 URL 模式不适用</small></div>
-            <div class="tune-ctl"><input type="number" id="cfg-asr-workers" min="1" max="8"></div>
+          <div class="fbox-stack">
+            <div class="fbox">
+              <div class="fbox-label">识别模式</div>
+              <select id="tr-asr-mode" class="fbox-ctl"></select>
+              <div class="fbox-desc">切段直传：音频在本地切小段逐段转写，可多选模型按顺序 failover。整段 URL 识别：把整段录音的公网下载地址交给云厂商识别，无大小上限、整段一次出时间戳；整段失败会自动降级回切段。</div>
+            </div>
+            <div class="fbox">
+              <div class="fbox-label">公网回调域名</div>
+              <input id="tr-public-url" class="fbox-ctl" placeholder="https://你的主机名.ts.net">
+              <div class="fbox-desc">整段 URL 识别时由云厂商回源拉取录音，必须能从公网访问本服务</div>
+            </div>
+            <div class="fbox">
+              <div class="fbox-label">语音转写用哪个 API 提供商</div>
+              <select id="tr-prov-asr" class="fbox-ctl"></select>
+            </div>
+            <div class="fbox">
+              <div class="fbox-label">转写并发数</div>
+              <input type="number" id="cfg-asr-workers" class="fbox-ctl fbox-ctl-num" min="1" max="8">
+              <div class="fbox-desc">切段兜底模式的分段转写并发（2-6），整段 URL 模式不适用</div>
+            </div>
+            <div class="fbox fbox-wide">
+              <div class="fbox-label">转写模型</div>
+              <div class="mp-slot" id="tr-mp-asr"></div>
+            </div>
+          </div>
+          <div class="fbox-foot">
+            <button class="primary" id="tr-save-asr">保存语音转写</button>
+            <span class="fbox-dirty">未保存的改动</span>
           </div>
         </div>
 
-        <div class="cfg-card">
+        <div class="cfg-card" data-sec="vision">
           <div class="cfg-card-head"><span class="cfg-card-title">🖼 画面字幕 OCR</span></div>
-          <div class="form-row"><label>画面字幕识别用哪个 API 提供商</label><select id="tr-prov-vision"></select></div>
-          <div class="mp-slot" id="tr-mp-vision"></div>
-          <div class="tune-row" style="margin-top:10px">
-            <div class="tune-label">字幕区域高度：<small>画面底部保留比例，字幕不在底部时调大（0.05-0.5）</small></div>
-            <div class="tune-ctl"><input type="number" id="cfg-ocr-crop" min="0.05" max="0.5" step="0.01"></div>
+          <div class="fbox-stack">
+            <div class="fbox">
+              <div class="fbox-label">画面字幕识别用哪个 API 提供商</div>
+              <select id="tr-prov-vision" class="fbox-ctl"></select>
+            </div>
+            <div class="fbox">
+              <div class="fbox-label">字幕区域高度</div>
+              <input type="number" id="cfg-ocr-crop" class="fbox-ctl fbox-ctl-num" min="0.05" max="0.5" step="0.01">
+              <div class="fbox-desc">画面底部保留比例，字幕不在底部时调大（0.05-0.5）</div>
+            </div>
+            <div class="fbox">
+              <div class="fbox-label">OCR 并发数</div>
+              <input type="number" id="cfg-ocr-workers" class="fbox-ctl fbox-ctl-num" min="1" max="12">
+              <div class="fbox-desc">每帧图片识别并发（3-8）</div>
+            </div>
+            <div class="fbox fbox-wide">
+              <div class="fbox-label">OCR 模型（留空则复用翻译与精讲的主模型）</div>
+              <div class="mp-slot" id="tr-mp-vision"></div>
+            </div>
           </div>
-          <div class="tune-row" style="margin-top:8px">
-            <div class="tune-label">OCR 并发数：<small>每帧图片识别并发（3-8）</small></div>
-            <div class="tune-ctl"><input type="number" id="cfg-ocr-workers" min="1" max="12"></div>
+          <div class="fbox-foot">
+            <button class="primary" id="tr-save-vision">保存画面字幕 OCR</button>
+            <span class="fbox-dirty">未保存的改动</span>
           </div>
         </div>
 
-        <div class="cfg-card">
+        <div class="cfg-card" data-sec="chat">
           <div class="cfg-card-head"><span class="cfg-card-title">📝 翻译与精讲</span></div>
-          <div class="form-row"><label>翻译与精讲讲解用哪个 API 提供商</label><select id="tr-prov-chat"></select></div>
-          <div class="mp-slot" id="tr-mp-chat"></div>
-          <div class="tune-row" style="margin-top:10px">
-            <div class="tune-label">翻译并发数：<small>翻译批次并发（1-6）</small></div>
-            <div class="tune-ctl"><input type="number" id="cfg-tr-workers" min="1" max="8"></div>
+          <div class="fbox-stack">
+            <div class="fbox">
+              <div class="fbox-label">翻译与精讲讲解用哪个 API 提供商</div>
+              <select id="tr-prov-chat" class="fbox-ctl"></select>
+            </div>
+            <div class="fbox">
+              <div class="fbox-label">翻译并发数</div>
+              <input type="number" id="cfg-tr-workers" class="fbox-ctl fbox-ctl-num" min="1" max="8">
+              <div class="fbox-desc">翻译批次并发（1-6）</div>
+            </div>
+            <div class="fbox fbox-wide">
+              <div class="fbox-label">翻译与精讲模型</div>
+              <div class="mp-slot" id="tr-mp-chat"></div>
+            </div>
+          </div>
+          <div class="fbox-foot">
+            <button class="primary" id="tr-save-chat">保存翻译与精讲</button>
+            <span class="fbox-dirty">未保存的改动</span>
           </div>
         </div>
 
-        <div class="form-actions set-savebar" id="tr-savebar">
-          <button class="primary" id="tr-save" style="padding:9px 26px">保存设置</button>
-        </div>
       </section>
     </div>`);
+
+  // ---- sectioned saving -------------------------------------------------
+  // Each card PUTs only its own fields. put_config overwrites just the keys
+  // present in the body, so saving OCR can neither clobber an unsaved ASR
+  // edit nor be blocked by another section's validation.
+  function numOf(id, dflt) {
+    return parseInt(document.getElementById(id)?.value, 10) || dflt;
+  }
+  function floatOf(id, dflt) {
+    const v = parseFloat(document.getElementById(id)?.value);
+    return Number.isFinite(v) ? v : dflt;
+  }
+
+  /** Provider + ordered model list for one role, model-free kinds forced empty. */
+  function roleBody(role) {
+    const pid = document.getElementById(`tr-prov-${role}`)?.value || "";
+    const models = isModelFreeRole(role) ? [] : [...rolePicked[role]];
+    return {
+      [`${role}_provider`]: pid,
+      [`${role}_models`]: models,
+      [`${role}_model`]: models[0] || "",
+    };
+  }
+
+  function asrSectionBody() {
+    return {
+      ...roleBody("asr"),
+      asr_mode: document.getElementById("tr-asr-mode").value || "segmented",
+      public_base_url: document.getElementById("tr-public-url").value.trim(),
+      asr_workers: numOf("cfg-asr-workers", 4),
+    };
+  }
+  function visionSectionBody() {
+    return {
+      ...roleBody("vision"),                                   // may stay empty -> chat fallback
+      ocr_workers: numOf("cfg-ocr-workers", 6),
+      ocr_bottom_crop: floatOf("cfg-ocr-crop", 0.22),
+    };
+  }
+  function chatSectionBody() {
+    return { ...roleBody("chat"), translate_workers: numOf("cfg-tr-workers", 3) };
+  }
+
+  function validateAsrSection() {
+    // tencent / doubao transcribe without any model name — skip the check
+    if (!isModelFreeRole("asr") && !rolePicked.asr.length) {
+      toast("请为「语音转写」选择至少一个模型");
+      return false;
+    }
+    if ((document.getElementById("tr-asr-mode").value || "segmented") === "filetrans") {
+      const kindOk = FILETRANS_KINDS.has(providerKind(document.getElementById("tr-prov-asr").value));
+      const url = document.getElementById("tr-public-url").value.trim();
+      if (!kindOk || !url) {
+        toast("整段 URL 识别需要腾讯云/豆包提供商，并填写公网回调域名");
+        return false;
+      }
+    }
+    return true;
+  }
+  function validateVisionSection() { return true; }   // empty vision is legal: OCR reuses chat
+  function validateChatSection() {
+    if (!rolePicked.chat.length) { toast("请为「翻译与精讲」选择至少一个模型"); return false; }
+    return true;
+  }
+
+  const SECTION_SAVE = {
+    asr:    { btn: "tr-save-asr",    ok: "语音转写设置已保存",      validate: validateAsrSection,    body: asrSectionBody },
+    vision: { btn: "tr-save-vision", ok: "画面字幕 OCR 设置已保存", validate: validateVisionSection, body: visionSectionBody },
+    chat:   { btn: "tr-save-chat",   ok: "翻译与精讲设置已保存",    validate: validateChatSection,   body: chatSectionBody },
+  };
+
+  async function saveSection(sec) {
+    const spec = SECTION_SAVE[sec];
+    if (!spec || !spec.validate()) return;
+    const btn = document.getElementById(spec.btn);
+    const foot = btn?.closest(".fbox-foot");
+    if (btn) btn.disabled = true;
+    try {
+      await api("/api/config", { method: "PUT", body: JSON.stringify(spec.body()) });
+      cfgCache = await api("/api/config");   // refresh pools / health, keep in-page edits
+      foot?.classList.remove("dirty");
+      toast(spec.ok);
+    } catch (err) {
+      toast("保存失败: " + err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  // ---- unsaved-change marker -------------------------------------------
+  // input/change bubble from the card's controls; programmatic `.value = …`
+  // in init() fires neither, so bootstrapping cannot mark anything dirty.
+  let booting = true;
+  function cardOf(sec) { return $app.querySelector(`.cfg-card[data-sec="${sec}"]`); }
+  function markDirty(sec) {
+    if (booting) return;
+    cardOf(sec)?.querySelector(".fbox-foot")?.classList.add("dirty");
+  }
+  ["asr", "vision", "chat"].forEach((sec) => {
+    const card = cardOf(sec);
+    if (!card) return;
+    const onEdit = () => markDirty(sec);
+    card.addEventListener("input", onEdit);
+    card.addEventListener("change", onEdit);
+  });
 
   function globalPoolFor(pid) {
     return (cfgCache?.global_models || {})[pid] || [];
@@ -2345,6 +2489,8 @@ function renderTranscribeSettings() {
 
   /** Redraw a role picker (and anything that quotes it). */
   function redrawRole(role) {
+    // model add/remove/reorder and provider switches never fire input/change
+    markDirty(role);
     drawRolePicker(role);
     // the OCR picker states which chat model it falls back to, so it has to
     // follow the chat selection
@@ -2577,7 +2723,6 @@ function renderTranscribeSettings() {
     document.getElementById("cfg-ocr-workers").value = cfgCache.ocr_workers || 6;
     document.getElementById("cfg-asr-workers").value = cfgCache.asr_workers || 4;
     document.getElementById("cfg-tr-workers").value = cfgCache.translate_workers || 3;
-    document.getElementById("tr-asr-mode").value = cfgCache.asr_mode || "segmented";
     document.getElementById("tr-public-url").value = cfgCache.public_base_url || "";
     const urlInput = document.getElementById("tr-public-url");
     // the domain decides whether filetrans is usable at all — re-evaluate live
@@ -2590,56 +2735,12 @@ function renderTranscribeSettings() {
       if (isModelFreeRole(r.key)) rolePicked[r.key] = [];
     });
     drawAllRolePickers();
+    booting = false;            // from here on, edits mark their card dirty
   }
 
-  document.getElementById("tr-save").onclick = async () => {
-    if (!rolePicked.chat.length) { toast("请为「翻译与精讲」选择至少一个模型"); return; }
-    // tencent / doubao transcribe without any model name — skip the check
-    const asrModelFree = isModelFreeRole("asr");
-    if (!asrModelFree && !rolePicked.asr.length) { toast("请为「语音转写」选择至少一个模型"); return; }
-    const asrMode = document.getElementById("tr-asr-mode").value || "segmented";
-    const publicUrl = document.getElementById("tr-public-url").value.trim();
-    if (asrMode === "filetrans") {
-      // only tencent / doubao have a filetrans channel, and both need the
-      // provider to download the audio from us. A doubao provider set to
-      // segmented is NOT an error (it always transcribes whole files) — the
-      // check fires only when filetrans was actually asked for.
-      const kindOk = FILETRANS_KINDS.has(providerKind(document.getElementById("tr-prov-asr").value));
-      if (!kindOk || !publicUrl) {
-        toast("整段 URL 识别需要腾讯云/豆包提供商，并填写公网回调域名");
-        return;
-      }
-    }
-    const body = {
-      chat_models: rolePicked.chat,
-      asr_models: rolePicked.asr,
-      vision_models: rolePicked.vision,
-      chat_provider: document.getElementById("tr-prov-chat").value,
-      asr_provider: document.getElementById("tr-prov-asr").value,
-      vision_provider: document.getElementById("tr-prov-vision").value,
-      ocr_workers: parseInt(document.getElementById("cfg-ocr-workers").value, 10) || 6,
-      ocr_bottom_crop: parseFloat(document.getElementById("cfg-ocr-crop").value) || 0.22,
-      asr_workers: parseInt(document.getElementById("cfg-asr-workers").value, 10) || 4,
-      translate_workers: parseInt(document.getElementById("cfg-tr-workers").value, 10) || 3,
-      asr_mode: asrMode,
-      public_base_url: publicUrl,
-    };
-    ROLE_META.forEach((r) => {
-      body[`${r.key}_model`] = rolePicked[r.key][0] || "";
-    });
-    if (asrModelFree) {
-      // never persist a fake model name for a provider that ignores it
-      body.asr_models = [];
-      body.asr_model = "";
-    }
-    try {
-      await api("/api/config", { method: "PUT", body: JSON.stringify(body) });
-      cfgCache = await api("/api/config");
-      toast("已保存");
-    } catch (err) {
-      toast("保存失败: " + err.message);
-    }
-  };
+  document.getElementById("tr-save-asr").onclick = () => saveSection("asr");
+  document.getElementById("tr-save-vision").onclick = () => saveSection("vision");
+  document.getElementById("tr-save-chat").onclick = () => saveSection("chat");
 
   init();
 }
