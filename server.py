@@ -2336,10 +2336,8 @@ async def generate(cid: str, request: Request):
     cfg = load_config()
     if not cfg.get("providers"):
         raise HTTPException(400, "请先在设置页配置 API")
-    if "asr" in channels:
-        _ensure_asr_provider_ready(cfg)
-    if not get_provider_cfg(cfg, "chat").get("base_url"):
-        raise HTTPException(400, "Chat provider 未配置")
+    # Resolve the channel choice BEFORE any check that reads `channels`
+    # (otherwise `channels` is an unbound local here -> UnboundLocalError/500).
     body = {}
     try:
         body = await request.json()
@@ -2360,6 +2358,10 @@ async def generate(cid: str, request: Request):
             channels = set(mat.get("last_channels") or [])
         if not channels:
             channels = valid
+    if "asr" in channels:
+        _ensure_asr_provider_ready(cfg)
+    if not get_provider_cfg(cfg, "chat").get("base_url"):
+        raise HTTPException(400, "Chat provider 未配置")
     if cid not in JOBS:
         # a fresh generate is explicit new intent: clear a stale cancelled /
         # interrupted status (incl. the zombie left by a container restart)

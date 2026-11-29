@@ -784,18 +784,18 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
 .bk-table { width: 100%; border-collapse: collapse; font-size: clamp(12.5px, 0.2vw + 12px, 14px); }
 .bk-table th { text-align: left; color: var(--ink-3); font-weight: 500; padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 .bk-table td { padding: 9px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; white-space: nowrap; }
-.bk-table td.mat-title-cell { white-space: nowrap; min-width: 200px; max-width: 460px; }
+.bk-table td.mat-title-cell { white-space: nowrap; }
 .bk-table a { color: var(--accent); text-decoration: none; margin-right: 10px; white-space: nowrap; }
 .bk-table button { white-space: nowrap; }
 .mat-title {
   display: inline-block; vertical-align: middle;
-  max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-weight: 500; margin-right: 6px;
 }
 .mat-play { font-size: 12.5px; }
 .mat-rename {
   border: 1px solid var(--line); background: var(--panel); color: var(--ink-2);
-  padding: 2px 10px; font-size: 12px; border-radius: 6px; white-space: nowrap;
+  padding: 1px 8px; font-size: 11.5px; border-radius: 6px; white-space: nowrap;
 }
 .mat-rename:hover { color: var(--accent); border-color: var(--accent); }
 /* inline rename editor — refreshMaterials() skips its 3s re-render while this exists */
@@ -804,11 +804,60 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
   border: 1px solid var(--accent); border-radius: 6px; background: var(--panel);
   color: var(--ink); vertical-align: middle; margin-right: 6px;
 }
-/* keep title row on one line: everything inline, title truncates first */
+/* title cell children stay vertically centred (the cell itself becomes a flex
+   container in the material list, see below) */
 .mat-title-cell > * { vertical-align: middle; }
 
 /* horizontal-scroll-safe table wrapper */
 .table-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+
+/* ---- material list: 7 columns, one screen, no horizontal scroll ----------
+   `table-layout: fixed` + the per-column <th> widths in refreshMaterials()
+   make the table obey the container width instead of growing with its
+   content, so nothing overflows the wrapper. The title column is the only
+   one without a width: it absorbs whatever the fixed columns leave over.
+
+   Everything below is scoped to `.mat-table` on purpose — the backups and
+   admin-users tables reuse `.bk-table` and must keep auto layout: their wide
+   操作 column would be clipped by fixed widths plus `overflow: hidden`.
+
+   Fixed widths: 类型 48 + 大小 90 + 添加时间 126 + 来源 52 + 状态 78 +
+   操作 168 = 562px, leaving the title ~438px on a 1000px-wide content area.
+   大小/添加时间 sit above the first estimate because the enforced cell width
+   clips them otherwise: "10240.0 MB" needs ~86px and "2025-11-29 15:42"
+   needs ~121px at the 14px upper bound of the font clamp (measured in
+   headless Edge).    状态 is the only column that still truncates on purpose —
+   its long error text keeps the full message in the span's title tooltip.
+
+   `min-width: 820px` is the graceful-degradation floor: 562px of fixed
+   columns still leaves the title column 258px (its controls need ~217px),
+   and it keeps the 1081-1106 viewport band — sidebar still 220px wide,
+   content area 835-860px — free of a few-pixel scrollbar. */
+.bk-table.mat-table { table-layout: fixed; min-width: 820px; }
+.bk-table.mat-table th { padding: 4px 8px; }
+.bk-table.mat-table td { padding: 5px 8px; overflow: hidden; text-overflow: ellipsis; }
+/* flex `gap` spaces the controls inside a cell, so drop the legacy link margin */
+.bk-table.mat-table td a { margin-right: 0; }
+/* The <td>s must stay table-cells: `display: flex` on a <td> makes the
+   browser generate an anonymous table-cell around it, which is baseline
+   aligned and does not stretch — a tall row (wrapped action buttons) then
+   left the title cell hanging at the top while its neighbours stayed
+   centred. Flex therefore lives on an inner div (.trow / .arow). */
+.bk-table.mat-table td.mat-title-cell,
+.bk-table.mat-table td.mat-act-cell { display: table-cell; vertical-align: middle; }
+/* title row: the title shrinks and truncates, ✎改名 / ▶播放 stay in the column */
+.bk-table.mat-table .trow { display: flex; align-items: center; gap: 6px; }
+.bk-table.mat-table .trow .mat-title { flex: 1 1 auto; min-width: 0; }
+/* inline rename editor: let it shrink instead of pushing ▶播放 out of the cell */
+.bk-table.mat-table .trow .mat-rename-input { flex: 1 1 auto; min-width: 0; }
+/* action row: buttons wrap inside the 168px column instead of overflowing */
+.bk-table.mat-table .arow {
+  display: flex; flex-wrap: wrap; gap: 4px;
+  justify-content: flex-end; align-items: center; align-content: center;
+  white-space: normal;
+}
+.bk-table.mat-table .arow button { padding: 3px 8px; font-size: 12px; }
+.bk-table.mat-table .badge { font-size: 11px; padding: 2px 8px; }
 
 /* calibration panel */
 .cal-overlay {

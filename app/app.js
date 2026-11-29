@@ -306,30 +306,33 @@ async function refreshMaterials() {
       wrap.innerHTML = `<div class="panel-empty">还没有素材，上传文件或粘贴链接添加</div>`;
       return;
     }
-    wrap.innerHTML = `<div class="table-scroll"><table class="bk-table">
-      <tr><th>标题</th><th>类型</th><th>大小</th><th>添加时间</th><th>来源</th><th>状态</th><th style="width:220px"></th></tr>` +
+    // .mat-table = fixed layout + these th widths (see styles.css) so all 7
+    // columns fit one screen; the title column carries no width and absorbs
+    // whatever is left. Keep every <th> in sync with the <td> order below.
+    wrap.innerHTML = `<div class="table-scroll"><table class="bk-table mat-table">
+      <tr><th>标题</th><th style="width:48px">类型</th><th style="width:90px">大小</th><th style="width:126px">添加时间</th><th style="width:52px">来源</th><th style="width:78px">状态</th><th style="width:168px"></th></tr>` +
       list.map((m) => {
         const statusLabel = { ready: "就绪", downloading: "下载中", error: "下载失败" }[m.status || "ready"] || "就绪";
         const downloading = m.status === "downloading";
         return `
       <tr data-mid="${esc(m.id)}">
-        <td class="mat-title-cell">
+        <td class="mat-title-cell"><div class="trow">
           ${m.course_id ? `<a class="badge ready" style="text-decoration:none;vertical-align:middle;margin-right:8px" href="#/course/${esc(m.course_id)}">已有课程 →</a>` : ""}<span class="mat-title">${esc(m.title)}</span>
           <button class="mat-rename" data-rename="${esc(m.id)}" title="重命名">✎ 改名</button>
           ${m.media_exists ? `<a class="mat-play" data-play="${esc(m.id)}" href="#" title="播放">▶ 播放</a>` : ""}
-        </td>
+        </div></td>
         <td>${m.kind === "audio" ? "音频" : "视频"}</td>
         <td>${m.size_mb} MB</td>
         <td>${fmtCNTime(m.created_at)}</td>
         <td>${m.source_url ? `<a href="${esc(m.source_url)}" target="_blank" rel="noopener" style="color:var(--accent)">链接</a>` : "上传"}</td>
         <td>${downloading ? '<span class="spinner"></span> ' : ""}<span class="${m.status === "error" ? "flag-uncertain" : ""}" title="${esc(m.error || "")}">${statusLabel}${m.error ? " · " + esc(m.error.slice(0, 60)) : ""}</span></td>
-        <td>
+        <td class="mat-act-cell"><div class="arow">
           ${m.course_id && m.media_exists ? `<a class="badge ready" style="text-decoration:none" href="#/course/${esc(m.course_id)}?hl=material">查看课程 →</a>` : ""}
           ${!m.course_id && !downloading && m.status !== "error" ? `<button class="primary" data-genc="${esc(m.id)}" ${m.media_exists ? "" : "disabled"}>生成课程</button>` : ""}
           ${m.status === "error" ? `<button data-reimport="${esc(m.id)}" title="用原链接重新导入">↻ 重试导入</button>` : ""}
-          ${m.media_exists && m.course_id ? `<button data-regen="${esc(m.course_id)}" title="重新生成课程">↻</button>` : ""}
+          ${m.media_exists && m.course_id && m.status !== "error" ? `<button data-regen="${esc(m.course_id)}" title="重新生成课程">↻</button>` : ""}
           <button class="danger" data-del="${esc(m.id)}">删除</button>
-        </td>
+        </div></td>
       </tr>`;
       }).join("") + `</table></div>`;
 
