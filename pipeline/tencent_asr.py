@@ -32,7 +32,11 @@ VERSION = "2019-06-14"
 # 5MB upstream cap applies to the base64 payload; stay a little under.
 MAX_DATA_BYTES = 3_600_000
 
-DEFAULT_ENGINE = "16k_zh_en_2.0"
+# Defaults to a 基础版 engine: the 10h/month free grant only covers 基础版
+# (16k_zh-PY / 16k_en / 16k_zh); 大模型版 engines are billed per audio second.
+# Must match the front-end default in app/app.js so what the settings page shows
+# is what actually runs.
+DEFAULT_ENGINE = "16k_zh-PY"
 
 
 def _hmac(key: bytes, msg: str) -> bytes:

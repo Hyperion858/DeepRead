@@ -704,12 +704,17 @@ function drawCoursePage() {
             <div style="text-align:center;margin-top:18px"><a href="#/courses" class="gen-back">← 返回课程库</a></div>
           </div>
         </div>
-        <div class="gen-right">
-          <div class="gen-log-head">
+        <div class="gen-right run-log">
+          <div class="run-log-head">
             <span>运行日志</span>
-            <span class="gen-log-hint">每 2.5s 增量刷新 · 自动滚到底部</span>
+            <div class="gen-log-tools">
+              <span class="gen-log-hint">每 2.5s 增量刷新</span>
+              <button id="gen-log-clear" title="清空日志">清空</button>
+            </div>
           </div>
-          <div class="gen-log" id="gen-log"><div class="gen-log-line">加载中…</div></div>
+          <div class="run-log-body" id="gen-log">
+            <div class="run-log-empty">生成开始后，这里会打印每个阶段的进度。</div>
+          </div>
         </div>
       </div>`);
     if (working) {
@@ -734,8 +739,16 @@ function drawCoursePage() {
         if (stEl) stEl.innerHTML = `<b>${stageNames[st.status.stage] || st.status.stage}</b> — ${esc(st.status.detail || "")} <b class="gen-pct">${Math.round((st.status.progress || 0) * 100)}%</b>`;
       }, 3000);
       // ---- run log: incremental poll (after=<seq>), auto-stick to bottom ----
+      // Rendered with the shared .run-log-* classes so it looks exactly like
+      // the run log on the model-config page.
       const logEl = document.getElementById("gen-log");
       let lastSeq = 0;
+      // backend levels are info / warn / error -> .run-log-row.ok|fail|warn
+      const levelClass = (level) => {
+        if (level === "error") return " fail";
+        if (level === "warn") return " warn";
+        return "";
+      };
       const pollRunlog = async () => {
         if (!logEl.isConnected) { clearInterval(state.runlogTimer); return; }
         try {
@@ -743,9 +756,11 @@ function drawCoursePage() {
           const entries = data.entries || [];
           if (!entries.length) return;
           const stick = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
+          const empty = logEl.querySelector(".run-log-empty");
+          if (empty) empty.remove();
           for (const e of entries) {
             const div = document.createElement("div");
-            div.className = `gen-log-line lv-${e.level || "info"}`;
+            div.className = `run-log-row${levelClass(e.level)}`;
             const t = (e.ts || "").slice(11, 19);
             const pct = e.progress != null ? ` (${Math.round(e.progress * 100)}%)` : "";
             div.textContent = `[${t}] ${e.message || ""}${pct}`;
@@ -756,6 +771,14 @@ function drawCoursePage() {
           if (stick) logEl.scrollTop = logEl.scrollHeight;
         } catch (err) { /* transient — next tick retries */ }
       };
+      // Clear only the rendered DOM — lastSeq is deliberately left untouched so
+      // the next poll keeps appending new lines instead of replaying history.
+      const genLogClearBtn = document.getElementById("gen-log-clear");
+      if (genLogClearBtn) {
+        genLogClearBtn.onclick = () => {
+          logEl.innerHTML = `<div class="run-log-empty">日志已清空</div>`;
+        };
+      }
       clearInterval(state.runlogTimer);
       state.runlogTimer = setInterval(pollRunlog, 2500);
       pollRunlog();
@@ -1808,15 +1831,22 @@ function renderSettings() {
         <div class="form-row"><label>识别引擎</label>
           <select class="p-engine">
             ${[
-              ["16k_zh_en_2.0", "中英大模型 2.0（推荐，31 种方言）"],
-              ["16k_zh_en", "中英大模型 1.0"],
-              ["16k_en_large", "英语大模型"],
-              ["16k_zh", "中文普通话通用"],
-              ["16k_multi_lang", "多语种（无标点分段）"],
+              // free tier first (the 10h/month grant only covers 基础版 engines),
+              // then the 大模型版 ones which are billed per audio second.
+              // Short labels on purpose: the free-quota hours are spelled out in
+              // the hint below, repeating them here overflowed the narrow
+              // three-column layout.
+              ["16k_zh-PY", "中英粤混合 · 基础版 · 免费"],
+              ["16k_en", "英语 · 基础版 · 免费"],
+              ["16k_zh", "普通话 · 基础版 · 免费"],
+              ["16k_zh_en_2.0", "中英大模型 2.0 · 大模型版 · 收费"],
+              ["16k_zh_en", "中英大模型 1.0 · 大模型版 · 收费"],
+              ["16k_en_large", "英语大模型 · 大模型版 · 收费"],
+              ["16k_multi_lang", "多语种 · 大模型版 · 收费"],
             ].map(([v, label]) =>
-              `<option value="${v}"${(p.engine || "16k_zh_en_2.0") === v ? " selected" : ""}>${label}</option>`).join("")}
+              `<option value="${v}"${(p.engine || "16k_zh-PY") === v ? " selected" : ""}>${label}</option>`).join("")}
           </select></div>
-        <div class="mp-hint">ⓘ 腾讯云按音频时长计费，每月有免费额度。切段直传走数据直传（≤3.6MB/段）；「整段 URL 识别」模式则给腾讯一个带签名的临时下载地址，无大小上限。</div>
+        <div class="mp-hint">ⓘ 腾讯云录音文件识别每月赠送 10 小时免费额度，仅基础版引擎可用（16k_zh-PY / 16k_en / 16k_zh），默认使用 16k_zh-PY；大模型版按量计费、不含免费额度。切段直传走数据直传（≤3.6MB/段）；「整段 URL 识别」模式则给腾讯一个带签名的临时下载地址，无大小上限。</div>
         ` : isDoubao ? `
         <div class="form-row"><label>API Key</label>
           <input class="p-key" type="password" value="${esc(p.api_key)}" placeholder="火山引擎 API Key（新版鉴权只填此项）"></div>
