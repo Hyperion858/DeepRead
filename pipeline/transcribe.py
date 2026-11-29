@@ -1320,7 +1320,14 @@ def transcribe(
 
     def _call_channel(i: int) -> list[dict[str, Any]]:
         """Channel layer only: returns SEGMENT-RELATIVE times for part i."""
-        if len(selected_models) > 1 and mode != "tencent":
+        # tencent / doubao own their transport (TC3 signing + async task /
+        # Volcano URL task) and ignore the model name, so per-model failover is
+        # meaningless for them. By construction neither reaches this point:
+        # `whole_file` above returns or raises for doubao, and tencent's segment
+        # path has its own branch below. The exclusion is defensive so a future
+        # segmented channel for doubao cannot silently fall through to the
+        # whisper-style branch with an empty base_url.
+        if len(selected_models) > 1 and mode not in ("tencent", "doubao"):
             from pipeline.lesson import audio_transcribe_with_failover
             segs, _used = audio_transcribe_with_failover(cfg, parts[i])
             return segs

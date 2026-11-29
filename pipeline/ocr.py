@@ -44,7 +44,8 @@ def _vision_provider(cfg: dict[str, Any]) -> dict[str, Any]:
     if prov is None and providers:
         prov = providers[0]
     model = cfg.get("vision_model") or cfg.get("chat_model") or ""
-    return {"base_url": (prov or {}).get("base_url", "").rstrip("/"),
+    return {"id": (prov or {}).get("id", ""),
+            "base_url": (prov or {}).get("base_url", "").rstrip("/"),
             "api_key": (prov or {}).get("api_key", ""),
             "model": model}
 

@@ -2183,7 +2183,6 @@ function renderTranscribeSettings() {
             <input id="tr-public-url" placeholder="https://你的主机名.ts.net（Tailscale Funnel 地址，需能从公网访问本服务）"></div>
           <div class="form-row"><label>语音转写用哪个 API 提供商</label><select id="tr-prov-asr"></select></div>
           <div class="mp-slot" id="tr-mp-asr"></div>
-          <div class="mp-hint" style="margin-top:8px">💡 推荐 <b>qwen-audio-3.0-asr-flash</b>：走原生识别接口，返回<b>逐词精确时间戳</b>，字幕对得准。<b>qwen3.x-omni-flash</b> 也能转写，但没有时间戳（字幕只能估算）。</div>
           <div class="tune-row" style="margin-top:10px">
             <div class="tune-label">转写并发数：<small>切段兜底模式的分段转写并发（2-6），整段 URL 模式不适用</small></div>
             <div class="tune-ctl"><input type="number" id="cfg-asr-workers" min="1" max="8"></div>
@@ -2228,12 +2227,51 @@ function renderTranscribeSettings() {
     return (cfgCache?.model_health || {})[`${pid || ""}||${model || ""}`] || null;
   }
 
+  // Providers whose ASR path ignores the model name completely (see
+  // pipeline/transcribe.py::_provider(): kind="tencent" -> TC3 录音文件识别,
+  // kind="doubao" -> Volcano async task — both read credentials only). They
+  // expose no model list, so asking for a model there is an unresolvable dead
+  // end: the picker is dropped and Save skips the "at least one model" check.
+  const MODEL_FREE_ASR_KINDS = {
+    tencent: "腾讯云录音文件识别无需选择模型 —— 识别引擎（engine）与 SecretId / SecretKey 在该 API 的「模型配置」页里填写，整段 / 切段识别都会直接用它们。",
+    doubao: "火山豆包录音文件识别无需选择模型 —— 识别能力由该 API 的 API Key / AppID 决定，在「模型配置」页里填写即可。",
+  };
+
+  function providerKind(pid) {
+    const prov = providers.find((p) => p.id === pid);
+    return (prov && prov.kind) || "openai";
+  }
+
+  /** Provider id currently selected for a role ("" when the select is empty). */
+  function roleProviderId(role) {
+    return document.getElementById(`tr-prov-${role}`)?.value || "";
+  }
+
+  /**
+   * True when the role's current provider has no model to pick.
+   * Only ASR can be model-free today (tencent / doubao).
+   */
+  function isModelFreeRole(role) {
+    if (role !== "asr") return false;
+    return Boolean(MODEL_FREE_ASR_KINDS[providerKind(roleProviderId(role))]);
+  }
+
   function drawRolePicker(role) {
-    const meta = ROLE_META.find((r) => r.key === role);
     const slot = document.getElementById(`tr-mp-${role}`);
     if (!slot) return;
     const pid = document.getElementById(`tr-prov-${role}`)?.value || "";
     const chosen = rolePicked[role];
+    // tencent / doubao: no model to choose — explain what is actually used
+    // instead of rendering an empty picker the user can never satisfy
+    if (isModelFreeRole(role)) {
+      slot.innerHTML = `<div class="mp-empty">${esc(MODEL_FREE_ASR_KINDS[providerKind(pid)])}</div>`;
+      return;
+    }
+    // no provider at all (provider list empty): nothing to add models to
+    if (!pid) {
+      slot.innerHTML = `<div class="mp-empty">请先在上方选择一个 API 提供商（没有可选时，先到「模型配置」页添加 API），再回来挑模型。</div>`;
+      return;
+    }
     const pool = globalPoolFor(pid);
     const availAll = pool;                    // everything, incl. already chosen
     const avail = pool.filter((m) => !chosen.includes(m));   // still addable
@@ -2247,18 +2285,27 @@ function renderTranscribeSettings() {
           <button class="mp-up" data-up="${i}" title="上移" ${i === 0 ? "disabled" : ""}>▲</button>
           <button class="mp-del" data-del="${i}" title="移除">✕</button>
         </div>`;
-    }).join("") : `<div class="mp-empty">还没有选择模型 — 先在「模型配置」页勾选该 API 的全局模型，再从下方添加</div>`;
+    }).join("") : `<div class="mp-empty">还没有选择模型 — 从下方搜索框或「＋ 手动添加」加入该 API 的模型。</div>`;
+    // A provider with no global model pool used to render no add-row at all,
+    // which left the user with no button to click. Always render the entry
+    // points and explain how to fill the pool.
+    const poolHint = pool.length
+      ? ""
+      : `<div class="mp-warn">该 API 还没有全局模型 —— 可到「模型配置」页点「↻ 获取模型」，或直接用下方「＋ 手动添加」输入模型名。</div>`;
+    const recommendHint = role === "asr"
+      ? `<div class="mp-hint" style="margin-top:8px">💡 推荐 <b>qwen-audio-3.0-asr-flash</b>：走原生识别接口，返回<b>逐词精确时间戳</b>，字幕对得准。<b>qwen3.x-omni-flash</b> 也能转写，但没有时间戳（字幕只能估算）。</div>`
+      : "";
     slot.innerHTML = `
       <div class="mp-list">${rows}</div>
-      ${pool.length ? `
+      ${poolHint}
       <div class="mp-add-row">
         <div class="mp-combo">
           <input type="text" class="mp-combo-input" placeholder="搜索并添加模型（${avail.length} 个可选）" autocomplete="off">
           <div class="mp-combo-list" hidden></div>
         </div>
         <button class="mp-manual-add" title="手动输入模型名">＋ 手动添加</button>
-      </div>` : ""}
-      <div class="mp-hint">点候选项直接加入；可多选，按顺序尝试：第一个是主模型，报错时自动换下一个。</div>`;
+      </div>
+      <div class="mp-hint">点候选项直接加入；可多选，按顺序尝试：第一个是主模型，报错时自动换下一个。</div>${recommendHint}`;
 
     slot.querySelectorAll("[data-up]").forEach((btn) => {
       btn.onclick = () => {
@@ -2342,8 +2389,15 @@ function renderTranscribeSettings() {
       // switching provider must reload that provider's chosen models: the old
       // selection belongs to the previous provider's pool and no longer applies
       sel.onchange = () => {
-        const pool = globalPoolFor(sel.value);
-        rolePicked[r.key] = rolePicked[r.key].filter((m) => pool.includes(m));
+        // switching to a model-free provider (tencent/doubao) means the old
+        // selection is meaningless — drop it so Save cannot write stale model
+        // names that belong to the previous provider
+        if (isModelFreeRole(r.key)) {
+          rolePicked[r.key] = [];
+        } else {
+          const pool = globalPoolFor(sel.value);
+          rolePicked[r.key] = rolePicked[r.key].filter((m) => pool.includes(m));
+        }
         drawRolePicker(r.key);
       };
     });
@@ -2365,12 +2419,20 @@ function renderTranscribeSettings() {
     document.getElementById("tr-asr-mode").value = cfgCache.asr_mode || "segmented";
     document.getElementById("tr-public-url").value = cfgCache.public_base_url || "";
     drawRoleProviders();
+    // a model-free ASR provider (tencent/doubao) has no model to carry over —
+    // discard whatever the stored config still holds so the picker state and
+    // the eventual Save body agree
+    ROLE_META.forEach((r) => {
+      if (isModelFreeRole(r.key)) rolePicked[r.key] = [];
+    });
     drawAllRolePickers();
   }
 
   document.getElementById("tr-save").onclick = async () => {
     if (!rolePicked.chat.length) { toast("请为「翻译与精讲」选择至少一个模型"); return; }
-    if (!rolePicked.asr.length) { toast("请为「语音转写」选择至少一个模型"); return; }
+    // tencent / doubao transcribe without any model name — skip the check
+    const asrModelFree = isModelFreeRole("asr");
+    if (!asrModelFree && !rolePicked.asr.length) { toast("请为「语音转写」选择至少一个模型"); return; }
     const body = {
       chat_models: rolePicked.chat,
       asr_models: rolePicked.asr,
@@ -2388,6 +2450,11 @@ function renderTranscribeSettings() {
     ROLE_META.forEach((r) => {
       body[`${r.key}_model`] = rolePicked[r.key][0] || "";
     });
+    if (asrModelFree) {
+      // never persist a fake model name for a provider that ignores it
+      body.asr_models = [];
+      body.asr_model = "";
+    }
     try {
       await api("/api/config", { method: "PUT", body: JSON.stringify(body) });
       cfgCache = await api("/api/config");
