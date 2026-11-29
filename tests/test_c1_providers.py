@@ -516,3 +516,20 @@ if __name__ == "__main__":
             print(f"FAIL  {fn.__name__}: {exc}")
     print(f"{len(fns) - failed}/{len(fns)} passed")
     sys.exit(1 if failed else 0)
+
+
+def test_tencent_without_mode_raises_loudly(monkeypatch, tmp_path):
+    """There is no default submission path: "segmented" and "filetrans"
+    differ in cost, concurrency and failure behaviour, so a missing choice
+    names the setting instead of quietly picking one for the user."""
+    monkeypatch.setattr(tr, "probe_duration", lambda p: 100.0)
+    cfg = {"providers": [{"id": "t1", "kind": "tencent", "api_key": "",
+                          "secret_id": "sid", "secret_key": "sk",
+                          "app_id": "A", "region": "ap-guangzhou",
+                          "engine": "16k_en"}],
+           "asr_provider": "t1"}
+    try:
+        tr.transcribe(tmp_path / "media.mp4", cfg, tmp_path)
+        assert False, "expected RuntimeError"
+    except RuntimeError as exc:
+        assert "转写方式未配置" in str(exc)

@@ -403,9 +403,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "ocr_interval": 1.0,          # silent-stretch sweep interval in seconds
     "asr_workers": 4,             # concurrent ASR segment transcriptions
     "translate_workers": 3,       # concurrent translation batches
-    # ASR 提交方式: "segmented" 本地切段直传（兜底模式，默认）；
-    # "filetrans" 整段 URL 交给云厂商录音文件识别（需厂商可回源下载）
-    "asr_mode": "segmented",
+    # ASR 提交方式没有可代入的默认值：腾讯云必须在「转写设置」页显式选择
+    # "segmented"（本地切段直传）或 "filetrans"（整段 URL 交厂商识别）。
+    # 空串 = 未配置，生成课程会报错并点名这一项。键本身要留在 DEFAULT_CONFIG，
+    # 因为 load_config 只保留已知键，删掉会让用户已存的值被静默丢弃。
+    "asr_mode": "",
     # OCR 场景采样（B3）：底部字幕带 scene 检测阈值与采样预算
     "ocr_scene_threshold": 0.12,  # ffmpeg scene 变化检测阈值（0~1，越小越敏感）
     "ocr_max_frames": 80,         # 单次任务最多识别的帧数
@@ -954,9 +956,17 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
             # public host (token IS the credential — no session involved)
             audio_url = ""
             _ap = get_provider_cfg(cfg, "asr")
-            _needs_url = (_ap.get("kind") == "doubao") or (
-                _ap.get("kind") == "tencent"
-                and str(cfg.get("asr_mode") or "segmented").strip().lower() == "filetrans")
+            _kind = _ap.get("kind") or "openai"
+            # 提交方式没有默认值。腾讯云的「切段直传」和「整段 URL 识别」在
+            # 成本、并发、失败行为上都不同，替用户选一个等于替他做决定 ——
+            # 缺了就报错并点名这一项，让他去设置页显式选一次。
+            _mode = str(cfg.get("asr_mode") or "").strip().lower()
+            if _kind == "tencent" and _mode not in ("segmented", "filetrans"):
+                raise RuntimeError(
+                    "语音转写方式未配置：请在「转写设置」页选择「切段直传」"
+                    "或「整段 URL 识别」")
+            _needs_url = (_kind == "doubao") or (
+                _kind == "tencent" and _mode == "filetrans")
             if "asr" in channels and _needs_url:
                 _mid = str(meta.get("material_id") or "")
                 _pub = str(cfg.get("public_base_url") or "").strip().rstrip("/")
@@ -969,8 +979,11 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
                         "豆包录音文件识别需要公网回调域名：请在「转写设置」页配置"
                         "公网回调域名（如 Tailscale Funnel 地址）")
                 else:
-                    log_event("pipeline", "filetrans 模式未配置公网回调域名，将降级切段兜底",
-                              course_id=cid, level="warn")
+                    # 腾讯云选了整段 URL 却没填域名：不再静默降级，否则用户
+                    # 以为自己用的是 URL 模式，实际跑的是切段
+                    raise RuntimeError(
+                        "已选择「整段 URL 识别」但未配置公网回调域名："
+                        "请在「转写设置」页填写公网回调域名（如 Tailscale Funnel 地址）")
             if "asr" in channels:
                 step += 1
                 # name what is about to run: "which engine/region is this using"

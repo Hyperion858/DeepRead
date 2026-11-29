@@ -267,3 +267,31 @@ def test_caption_crop_is_not_a_setting_any_more(app_api):
     assert resp.status_code == 200, resp.text
     assert "ocr_bottom_crop" not in _stored(server)
     assert "ocr_bottom_crop" not in client.get("/api/config").json()
+
+
+def test_asr_mode_is_not_a_default_any_more(app_api):
+    """Segmented vs whole-URL changes cost, concurrency and failure behaviour
+    for Tencent, so it must never be picked on the user's behalf.
+
+    The old default wrote "segmented" into every save and read it back as if
+    the user had chosen it — the same disease as the paid engine that got
+    picked silently. Now the default is "" — unconfigured, never a mode — and
+    the pipeline refuses to run until the user picks one. The key stays in
+    DEFAULT_CONFIG because load_config prunes unknown keys; deleting it would
+    silently drop a value the user had actually chosen.
+    """
+    client, server = app_api
+    assert server.DEFAULT_CONFIG.get("asr_mode") == ""
+
+    # a body that never mentions the mode must not invent one
+    resp = client.put("/api/config", json={"ocr_workers": 4})
+    assert resp.status_code == 200, resp.text
+    assert _stored(server).get("asr_mode", "") == ""
+
+    # absent = keep, "" = clear, explicit = store — the usual contract
+    client.put("/api/config", json={"asr_mode": "filetrans"})
+    assert _stored(server)["asr_mode"] == "filetrans"
+    client.put("/api/config", json={"asr_mode": ""})
+    assert _stored(server).get("asr_mode", "") == ""
+    client.put("/api/config", json={"asr_mode": "segmented"})
+    assert _stored(server)["asr_mode"] == "segmented"

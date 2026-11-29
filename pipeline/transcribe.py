@@ -1225,9 +1225,15 @@ def transcribe(
     # asr_mode: "filetrans" hands the whole recording to the engine via a
     # public URL (Tencent SourceType=0 / Doubao); "segmented" slices the
     # audio locally and transcribes part by part (兜底 mode). Doubao has no
-    # inline channel, so it is whole-URL only.
-    asr_mode = str(cfg.get("asr_mode") or "segmented").strip().lower()
+    # inline channel, so it is whole-URL only. There is no default here: for
+    # Tencent the two paths differ in cost, concurrency and failure behaviour,
+    # so a missing choice is an error that names the setting, not a guess.
+    asr_mode = str(cfg.get("asr_mode") or "").strip().lower()
     whole_file = (mode == "doubao") or (mode == "tencent" and asr_mode == "filetrans")
+    if mode == "tencent" and asr_mode not in ("segmented", "filetrans"):
+        raise RuntimeError(
+            "语音转写方式未配置：请在「转写设置」页选择「切段直传」"
+            "或「整段 URL 识别」")
 
     # B5 result cache: the whole ASR pass is keyed on media content +
     # provider/model/mode; a re-generate with unchanged settings skips it.

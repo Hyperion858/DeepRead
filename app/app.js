@@ -2235,7 +2235,7 @@ function renderTranscribeSettings() {
             <div class="fbox">
               <div class="fbox-label">识别模式</div>
               <select id="tr-asr-mode" class="fbox-ctl"></select>
-              <div class="fbox-desc">切段直传可多选模型按顺序 failover；整段 URL 识别无大小上限，整段失败会自动降级回切段。</div>
+              <div class="fbox-desc">切段直传：本地切片后分片直传，可多选模型按顺序 fallback。整段 URL 识别：整段交厂商拉取识别，无大小上限，识别中途失败会自动降级回切段。两种方式都不预选，需自己指定；未选择时生成课程会报错。</div>
             </div>
             <div class="fbox">
               <div class="fbox-label">公网回调域名</div>
@@ -2337,7 +2337,10 @@ function renderTranscribeSettings() {
   function asrSectionBody() {
     return {
       ...roleBody("asr"),
-      asr_mode: document.getElementById("tr-asr-mode").value || "segmented",
+      // no fallback: an unselected mode must stay empty so validateAsrSection
+      // can refuse it, instead of silently writing "segmented" on the user's
+      // behalf and then reading it back as if they had chosen it
+      asr_mode: document.getElementById("tr-asr-mode").value,
       public_base_url: document.getElementById("tr-public-url").value.trim(),
       asr_workers: numOf("cfg-asr-workers", 4),
     };
@@ -2358,8 +2361,16 @@ function renderTranscribeSettings() {
       toast("请为「语音转写」选择至少一个模型");
       return false;
     }
-    if ((document.getElementById("tr-asr-mode").value || "segmented") === "filetrans") {
-      const kindOk = FILETRANS_KINDS.has(providerKind(document.getElementById("tr-prov-asr").value));
+    const mode = document.getElementById("tr-asr-mode").value;
+    const kind = providerKind(roleProviderId("asr"));
+    // openai-compatible engines have exactly one submission path, so the
+    // choice is meaningless there — only a signed-credential engine branches
+    if (kind === "tencent" && !mode) {
+      toast("请选择语音转写的提交方式（切段直传 / 整段 URL 识别）");
+      return false;
+    }
+    if (mode === "filetrans") {
+      const kindOk = FILETRANS_KINDS.has(kind);
       const url = document.getElementById("tr-public-url").value.trim();
       if (!kindOk || !url) {
         toast("整段 URL 识别需要腾讯云/豆包提供商，并填写公网回调域名");
@@ -2513,17 +2524,20 @@ function renderTranscribeSettings() {
     const sel = document.getElementById("tr-asr-mode");
     if (!sel) return;
     const av = filetransAvailability();
-    // keep whatever the user picked in this page, else the stored value
-    const want = sel.value || cfgCache?.asr_mode || "segmented";
+    // keep whatever the user picked in this page, else the stored value.
+    // No default: this page must never pre-pick a mode for the user.
+    const want = sel.value || cfgCache?.asr_mode || "";
     const note = av.kindOk
       ? (av.urlOk ? "" : "（需先填公网回调域名）")
       : "（仅腾讯云/豆包支持）";
     sel.innerHTML =
-      `<option value="segmented">切段直传（兜底模式 · 默认）</option>` +
+      `<option value="">请选择…</option>` +
+      `<option value="segmented">切段直传（本地切段后分片直传）</option>` +
       `<option value="filetrans"${av.kindOk ? "" : " disabled"}>` +
       `整段 URL 识别（腾讯云 filetrans / 豆包，需公网回调域名）${note}</option>`;
-    // an option we just disabled must not stay selected
-    sel.value = (want === "filetrans" && av.kindOk) ? "filetrans" : "segmented";
+    // an option we just disabled must not stay selected, and an empty value
+    // stays empty so the save is refused instead of guessed
+    sel.value = (want === "filetrans" && !av.kindOk) ? "" : want;
   }
 
   /** Redraw a role picker (and anything that quotes it). */
