@@ -598,8 +598,42 @@ def _envelope_violations(
     return bad
 
 
+def _union_span_seconds(spans: list[dict[str, Any]] | None, duration: float) -> float:
+    """Total covered seconds of a span list (overlaps counted once)."""
+    total = 0.0
+    prev_end = 0.0
+    for s in sorted(spans or [], key=lambda x: float(x.get("start") or 0)):
+        try:
+            a = max(0.0, float(s.get("start") or 0))
+            b = min(float(s.get("end") or 0), duration) if duration > 0 else float(s.get("end") or 0)
+        except (TypeError, ValueError):
+            continue
+        if b <= a:
+            continue
+        a = max(a, prev_end)
+        if b > a:
+            total += b - a
+            prev_end = b
+    return total
+
+
+# Fraction of the detected SPEECH time the fused timeline must cover. When the
+# ASR spans are known they are the honest denominator: a vlog with 30% B-roll
+# legitimately leaves that runtime silent, and judging it against the whole
+# runtime (the old behaviour) refused a perfectly healthy 196 s farm vlog at
+# 72%. Collapse is still caught — 54 sentences covering 5 s of 139 s of speech
+# is 4%, far below the bar.
+COVERAGE_MIN = 0.8
+# Absolute floor, only meaningful next to a speech-based check: a timeline
+# that covers less than this share of the whole video is broken no matter how
+# little the ASR found (guards the double failure where ASR timestamps are
+# garbage too). Low on purpose — near-silent footage must still be able to pass.
+COVERAGE_MIN_MEDIA = 0.15
+
+
 def validate_timeline(
-    segments: list[dict[str, Any]], duration: float
+    segments: list[dict[str, Any]], duration: float,
+    speech_spans: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, str]:
     """End-to-end timestamp gate (A4) — the LAST check before anything is
     written to disk.
@@ -608,11 +642,10 @@ def validate_timeline(
       * no negative starts, no non-finite values;
       * every segment has start < end and starts within duration + 1 s;
       * segments are monotonic and overlap by at most 0.25 s;
-      * sentence time covers >= 80% of the media duration (a collapsed or
-        mostly-dropped timeline is a broken pipeline, not a sparse one).
-
-    Returns (ok, reason). ``duration <= 0`` skips the duration-dependent
-    checks (nothing to compare against).
+      * sentence time covers >= 80% of the *speech* time when ``speech_spans``
+        (the ASR segments) are supplied, plus >= 15% of the media duration as a
+        collapse floor; without speech spans it falls back to the old
+        "covers >= 80% of the media" rule.
     """
     if not segments:
         return False, "时间线为空（没有任何句子）"
@@ -645,9 +678,23 @@ def validate_timeline(
             covered += end - start
     if duration > 0:
         coverage = covered / duration
-        if coverage < 0.8:
+        speech = _union_span_seconds(speech_spans, duration)
+        if speech > 0:
+            rel = min(covered / speech, 1.0)
+            if rel < COVERAGE_MIN:
+                return False, (
+                    f"句子时间覆盖率不足（相对语音 {rel:.0%} < {COVERAGE_MIN:.0%}）"
+                    " —— 时间线可能塌缩或大量丢句"
+                )
+            if coverage < COVERAGE_MIN_MEDIA:
+                return False, (
+                    f"句子时间覆盖异常（仅占视频 {coverage:.0%} < {COVERAGE_MIN_MEDIA:.0%}）"
+                    " —— 时间线可能塌缩"
+                )
+            return True, ""
+        if coverage < COVERAGE_MIN:
             return False, (
-                f"句子时间覆盖率不足 ({coverage:.0%} < 80%) —— 时间线可能塌缩或大量丢句"
+                f"句子时间覆盖率不足 ({coverage:.0%} < {COVERAGE_MIN:.0%}) —— 时间线可能塌缩或大量丢句"
             )
     return True, ""
 

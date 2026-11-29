@@ -175,6 +175,54 @@ def test_gate_skips_duration_checks_without_duration():
     assert ok, reason
 
 
+# --- speech-relative coverage (vlog with silent B-roll) ---------------------
+
+def _vlog_asr() -> list[dict[str, Any]]:
+    """139 s of speech spread over a 196 s vlog (the live farm-vlog shape)."""
+    spans = [(0.2, 2.9), (3.21, 4.24), (9.18, 19.06), (19.47, 22.51),
+             (22.8, 34.81), (35.43, 46.09), (55.74, 70.66), (71.19, 80.65),
+             (81.06, 90.94), (91.26, 99.7), (99.93, 104.02), (106.86, 122.66),
+             (126.52, 140.72), (140.86, 149.33), (151.66, 152.06),
+             (159.79, 160.49), (167.26, 169.64), (171.82, 179.33),
+             (180.74, 187.51), (189.09, 195.82)]
+    return [{"start": a, "end": b, "text": "x"} for a, b in spans]
+
+
+def test_gate_accepts_vlog_timeline_that_covers_all_speech():
+    """72% of the media but ~100% of the speech: a healthy vlog timeline."""
+    asr = _vlog_asr()
+    fused = [{"start": s["start"], "end": s["end"], "text": "x"} for s in asr]
+    ok, reason = tr.validate_timeline(fused, 196.16, speech_spans=asr)
+    assert ok, reason
+
+
+def test_gate_rejects_timeline_that_drops_sentences():
+    """All speech kept except a third of it: relative coverage fails."""
+    asr = _vlog_asr()
+    kept = asr[: len(asr) * 2 // 3]
+    fused = [{"start": s["start"], "end": s["end"], "text": "x"} for s in kept]
+    ok, reason = tr.validate_timeline(fused, 196.16, speech_spans=asr)
+    assert not ok and "覆盖率" in reason
+
+
+def test_gate_rejects_collapsed_timeline_even_with_speech():
+    """One 5 s sentence over 139 s of speech must still fail."""
+    asr = _vlog_asr()
+    ok, reason = tr.validate_timeline([{"start": 0.0, "end": 5.0, "text": "x"}],
+                                      196.16, speech_spans=asr)
+    assert not ok and "覆盖率" in reason
+
+
+def test_gate_rejects_collapse_when_asr_spans_are_also_tiny():
+    """Double failure: speech spans say 5 s, fused covers them but is still a
+    sliver of the 196 s video -> the media floor catches it."""
+    asr = [{"start": 0.0, "end": 5.0, "text": "x"}]
+    ok, reason = tr.validate_timeline([{"start": 0.0, "end": 4.8, "text": "x"}],
+                                      196.16, speech_spans=asr)
+    assert not ok and "覆盖异常" in reason
+
+
+
 # --------------------------------------------------------------------------
 # A3: sequential-array translation protocol
 # --------------------------------------------------------------------------

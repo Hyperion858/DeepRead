@@ -108,3 +108,19 @@ def test_clean_text_survives_the_bilingual_split():
     main, secondary = _split_bilingual(cleaned)
     assert main and secondary
     assert ("national union" in main) != ("national union" in secondary)
+
+
+def test_model_refusal_is_not_a_caption():
+    """The exact two junk cues from the live 196 s farm vlog are dropped."""
+    import pytest
+    ocr = pytest.importorskip("pipeline.ocr")
+    assert ocr.is_model_refusal(
+        "很抱歉，你提供的字幕内容来自受版权保护的视频/影视材料，我不能为你转录这些受版权保护的文字内容。"
+        " 我可以帮你： 1. 提供该视频字幕的简短摘要；")
+    assert ocr.is_model_refusal(
+        "no 不会的图中的文字均不属于说话字幕（左侧竖排为装饰文字，瓶盖为品牌标识），按照要求应输出空字符串。")
+    assert ocr.is_model_refusal("I'm sorry, I can't transcribe copyrighted material.")
+    # real captions must survive
+    assert not ocr.is_model_refusal("the apple cider is really good too 苹果酒也很不错")
+    assert not ocr.is_model_refusal("no dogs. that means you 不让狗进 说你呢")
+    assert not ocr.is_model_refusal("")

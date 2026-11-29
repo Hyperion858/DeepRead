@@ -989,6 +989,35 @@ def _median_gap(results: list[tuple[float, str]]) -> float:
     return gaps[len(gaps) // 2]
 
 
+# ---- model talk that must never become a cue ------------------------------
+# Vision models occasionally answer with a refusal or a remark about the task
+# instead of the caption. Live examples from one 196 s farm vlog:
+#   "很抱歉，你提供的字幕内容来自受版权保护的视频/影视材料，我不能为你转录…"
+#   "…图中的文字均不属于说话字幕（左侧竖排为装饰文字…），按照要求应输出空字符串。"
+# Both are the model talking, never on-screen text, and they poisoned the cue
+# track (39 cues, 2 of them junk). Matched after clean_ocr_text, dropped and
+# counted instead of fused.
+_REFUSAL_PATTERNS = [
+    re.compile(r"(很|实在)?抱歉[^。]{0,60}(不能|无法)"),
+    re.compile(r"(不能|无法|不便)(为你)?(转录|提取|输出|提供)[^。]{0,20}(字幕|文字|内容)"),
+    re.compile(r"受版权保护的(视频|影视|材料|内容)"),
+    re.compile(r"作为(一个)?\s*(AI|人工智能|语言模型)"),
+    re.compile(r"按照要求应输出空字符串"),
+    re.compile(r"图中的文字(均)?不属于"),
+    re.compile(r"不属于(说话)?字幕"),
+    re.compile(r"(i'm sorry|i am sorry|i cannot|i can't)[^.]{0,40}(assist|help|transcribe|provide)",
+               re.I),
+]
+
+
+def is_model_refusal(text: str) -> bool:
+    """True when a vision reply is the model itself, not the caption."""
+    s = (text or "").strip()
+    if not s:
+        return False
+    return any(p.search(s) for p in _REFUSAL_PATTERNS)
+
+
 def extract_ocr_subtitles(
     media_path: Path,
     course_dir: Path,
@@ -1141,6 +1170,7 @@ def _extract_ocr_subtitles_inner(
         return (i, text)
 
     done_count = 0
+    refusal_dropped = 0
     # filename carries the sample index (extract_frames skips failed seeks),
     # so timestamps stay aligned even when some frames are missing
     entries: list[tuple[int, Path]] = []
@@ -1152,6 +1182,9 @@ def _extract_ocr_subtitles_inner(
         futures = {pool.submit(_ocr_one, e): e[0] for e in entries}
         for fut in _futures.as_completed(futures):
             i, text = fut.result()
+            if text and is_model_refusal(text):
+                refusal_dropped += 1
+                text = ""            # model talk is not on-screen text
             t = sample_times[i] if i < len(sample_times) else (i + 0.5) * interval
             results.append((t, text))
             done_count += 1
@@ -1177,6 +1210,7 @@ def _extract_ocr_subtitles_inner(
         log_list.append({
             "stage": "ocr", "model": prov.get("model", ""),
             "frames": len(entries), "cues": len(cues),
+            "refusals": refusal_dropped,
             "band": list(band) if band else "fallback",
             "frame_times": [round(t, 1) for t in sample_times],
         })
@@ -1190,5 +1224,6 @@ def _extract_ocr_subtitles_inner(
         except Exception:  # noqa: BLE001
             pass
     if progress_cb:
-        progress_cb(0.95, f"OCR 提取 {len(cues)} 条字幕")
+        note = f"（丢弃 {refusal_dropped} 条模型拒绝/元话语）" if refusal_dropped else ""
+        progress_cb(0.95, f"OCR 提取 {len(cues)} 条字幕{note}")
     return cues

@@ -1195,9 +1195,12 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
 
             # A4 end-to-end gate: the LAST check before anything touches disk.
             # A broken timeline (negative starts, over-length sentences,
-            # collapsed/overlapping order, <80% coverage) fails the course
-            # loudly instead of shipping garbage to the UI.
-            gate_ok, gate_reason = validate_timeline(segments, media_dur)
+            # collapsed/overlapping order, sentences not covering the detected
+            # speech) fails the course loudly instead of shipping garbage to
+            # the UI. speech_spans keeps vlogs with long silent B-roll from
+            # being judged against the whole runtime.
+            gate_ok, gate_reason = validate_timeline(
+                segments, media_dur, speech_spans=asr_segments)
             if not gate_ok:
                 # permanent failure evidence: the violating fused timeline plus
                 # every channel's raw input, so a live failure can be diagnosed
