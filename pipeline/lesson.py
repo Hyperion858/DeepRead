@@ -28,6 +28,9 @@ _MODEL_DEAD_MARKERS = (
     "model_not_found", "not found", "不存在", "not available",
     "no permission", "无权限", "deprecated", "decommissioned", "下线",
     "400", "429", "403", "402", "404",
+    # tencent async-task errors that mean "this engine/credential combination
+    # cannot run" — walking to the next selected engine beats aborting the run
+    "noamount", "failedoperation", "unsupportedoperation",
 )
 
 

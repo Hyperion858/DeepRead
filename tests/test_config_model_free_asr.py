@@ -93,21 +93,33 @@ def test_frontend_save_body_without_providers_keeps_tencent(app_api):
 # 3. The stored config still resolves the tencent / doubao pipeline path
 # --------------------------------------------------------------------------
 
-def test_stored_config_resolves_tencent_mode_without_models(app_api):
+def test_stored_config_resolves_tencent_mode_with_engine_pool(app_api):
+    """Tencent engines are now the ASR role's model list: picked from the
+    provider's global pool, resolved by _provider, never defaulted."""
+    import pytest
+
     client, server = app_api
     client.put("/api/config", json={"providers": [OPENAI, TENCENT]})
-    assert client.put("/api/config", json=_frontend_body("tc1")).status_code == 200
+    body = _frontend_body("tc1", asr_models=["16k_zh"], asr_model="16k_zh")
+    body["global_models"] = {"tc1": ["16k_zh", "16k_en"]}
+    assert client.put("/api/config", json=body).status_code == 200
 
     cfg = server.load_config()          # on-disk config, secrets unmasked
-    prov = tr._provider(cfg)            # must not raise on an empty model list
+    prov = tr._provider(cfg)
     assert prov["mode"] == "tencent"
     assert prov["provider_id"] == "tc1"
     assert prov["secret_id"] == "AKIDfake"
     assert prov["secret_key"] == "fakesecret"
     assert prov["region"] == "ap-shanghai"
-    assert prov["engine"] == "16k_zh"
-    # only a placeholder is filled in; the tencent path never sends it
-    assert prov["model"] in ("", "whisper-1")
+    assert prov["engines"] == ["16k_zh"]
+    assert "engine" not in prov, "the per-provider engine field must stay deleted"
+
+    # an empty engine selection is an error naming the setting, not a guess
+    empty = _frontend_body("tc1", asr_models=[], asr_model="")
+    assert client.put("/api/config", json=empty).status_code == 200
+    cfg = server.load_config()
+    with pytest.raises(RuntimeError, match="识别引擎未配置"):
+        tr._provider(cfg)
 
 
 def test_stored_config_resolves_doubao_mode_without_models(app_api):

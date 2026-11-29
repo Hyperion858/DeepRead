@@ -148,7 +148,7 @@ def test_tencent_url_reports_task_progress(monkeypatch):
     vouch for plus the elapsed wait — and drops none of the fields it gets.
     """
     rounds = [{"Data": {"Status": 0, "TaskId": 99}},
-              {"Data": {"Status": 2, "AudioDuration": 12500, "ResultDetail": [
+              {"Data": {"Status": 2, "AudioDuration": 12.5, "ResultDetail": [
                   {"StartMs": 0, "EndMs": 1200, "FinalSentence": "你好"},
                   {"StartMs": 1300, "EndMs": 2400, "FinalSentence": ""},
                   {"StartMs": 2500, "EndMs": 3600, "FinalSentence": "世界"}]}}]
@@ -193,42 +193,94 @@ def test_tencent_failure_reports_error_detail(monkeypatch):
 
 
 def test_generate_guard_reports_missing_engine_and_region(app_api):
-    """The pre-flight guard names the missing setting instead of falling back."""
+    """The pre-flight guard names the missing setting instead of falling back.
+
+    Engines are a multi-select pool referenced by the ASR role (asr_models):
+    an empty selection is the "engine missing" case; the region still lives
+    on the provider.
+    """
     import pytest
     from conftest import TENCENT
 
     _, server = app_api
-    for field, needle in (("engine", "识别引擎未配置"), ("region", "地域未配置")):
-        prov = dict(TENCENT)
-        prov[field] = ""
-        cfg = {"providers": [prov], "asr_provider": "tc1"}
-        with pytest.raises(Exception) as exc:
-            server._ensure_asr_provider_ready(cfg)
-        assert needle in str(getattr(exc.value, "detail", exc.value))
+    # no engines selected for the tencent ASR role
+    cfg = {"providers": [dict(TENCENT)], "asr_provider": "tc1", "asr_models": []}
+    with pytest.raises(Exception) as exc:
+        server._ensure_asr_provider_ready(cfg)
+    assert "识别引擎未配置" in str(getattr(exc.value, "detail", exc.value))
+
+    prov = dict(TENCENT)
+    prov["region"] = ""
+    cfg = {"providers": [prov], "asr_provider": "tc1", "asr_models": ["16k_zh"]}
+    with pytest.raises(Exception) as exc:
+        server._ensure_asr_provider_ready(cfg)
+    assert "地域未配置" in str(getattr(exc.value, "detail", exc.value))
 
 
-def test_config_can_clear_a_saved_engine(app_api):
-    """`engine: ""` must clear, `engine` absent must keep.
+def test_engine_pool_roundtrip_via_config_api(app_api):
+    """Engines live in global_models[pid]; the ASR role picks from that pool.
 
-    Without this a value saved once could never be un-set — the old fallback
-    resurrected it on every save.
+    put_config prunes asr_models against the pool, keeps the picked order and
+    syncs asr_model to the first pick — exactly the model contract, engines
+    included.     The legacy per-provider `engine` field is gone.
     """
+    import pytest
     from conftest import TENCENT
+
     client, _ = app_api
-
     assert client.put("/api/config", json={"providers": [dict(TENCENT)]}).status_code == 200
-    cleared = dict(TENCENT)
-    cleared["engine"] = ""
-    assert client.put("/api/config", json={"providers": [cleared]}).status_code == 200
-    prov = next(p for p in client.get("/api/config").json()["providers"] if p["id"] == "tc1")
-    assert prov["engine"] == ""
+    body = {
+        "global_models": {"tc1": ["16k_zh", "16k_en"]},
+        "asr_provider": "tc1",
+        "asr_models": ["16k_zh", "16k_en"],
+    }
+    assert client.put("/api/config", json=body).status_code == 200
+    cfg = client.get("/api/config").json()
+    assert cfg["global_models"]["tc1"] == ["16k_zh", "16k_en"]
+    assert cfg["asr_models"] == ["16k_zh", "16k_en"]
+    assert cfg["asr_model"] == "16k_zh"
+    prov = next(p for p in cfg["providers"] if p["id"] == "tc1")
+    assert "engine" not in prov, "the per-provider engine field must stay deleted"
 
-    # a payload that omits the key entirely keeps what is stored
-    assert client.put("/api/config", json={"providers": [dict(TENCENT)]}).status_code == 200
-    no_key = {k: v for k, v in TENCENT.items() if k != "engine"}
-    assert client.put("/api/config", json={"providers": [no_key]}).status_code == 200
-    prov = next(p for p in client.get("/api/config").json()["providers"] if p["id"] == "tc1")
-    assert prov["engine"] == "16k_zh"
+    # a pick outside the pool is pruned
+    assert client.put("/api/config", json={
+        "asr_models": ["16k_zh", "16k_bogus"],
+    }).status_code == 200
+    cfg = client.get("/api/config").json()
+    assert cfg["asr_models"] == ["16k_zh"]
+
+
+def test_legacy_engine_field_migrates_to_pool(app_api, tmp_path):
+    """A config.json written by the old code (provider carries `engine`)
+    migrates once on load: engine -> global_models[pid] + asr_models seed."""
+    import json
+
+    _, server = app_api
+    old_cfg = {
+        "providers": [{
+            "id": "tc1", "name": "腾讯云", "kind": "tencent",
+            "secret_id": "AKIDfake", "secret_key": "fakesecret",
+            "region": "ap-shanghai", "engine": "16k_zh",
+        }],
+        "asr_provider": "tc1", "asr_mode": "segmented",
+    }
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps(old_cfg), encoding="utf-8")
+    import pytest
+    mp = pytest.MonkeyPatch()
+    mp.setattr(server, "CONFIG_PATH", cfg_path)
+    try:
+        cfg = server.load_config()
+    finally:
+        mp.undo()
+    assert cfg["global_models"]["tc1"] == ["16k_zh"]
+    assert cfg["asr_models"] == ["16k_zh"]
+    assert cfg["asr_model"] == "16k_zh"
+    prov = next(p for p in cfg["providers"] if p["id"] == "tc1")
+    assert "engine" not in prov
+    # persisted, so the migration runs exactly once
+    on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert "engine" not in next(p for p in on_disk["providers"] if p["id"] == "tc1")
 
 
 
@@ -410,7 +462,7 @@ def test_media_token_round_trip_and_persistence(tmp_path):
 def _prov(mode: str, **extra: Any) -> dict[str, Any]:
     base = {"mode": mode, "model": "x", "provider_id": "p1",
             "base_url": "", "api_key": "", "secret_id": "sid", "secret_key": "sk",
-            "app_id": "", "region": "ap-guangzhou", "engine": ""}
+            "app_id": "", "region": "ap-guangzhou", "engines": ["16k_en"]}
     base.update(extra)
     return base
 
@@ -494,8 +546,8 @@ def test_tencent_filetrans_without_url_degrades_to_segmented(monkeypatch, tmp_pa
 
     monkeypatch.setattr(tr, "extract_audio", boom)
     cfg = {"providers": [{"id": "t1", "kind": "tencent", "secret_id": "sid",
-                          "secret_key": "sk", "region": "r", "engine": ""}],
-           "asr_provider": "t1", "asr_model": "x", "asr_mode": "filetrans"}
+                          "secret_key": "sk", "region": "r"}],
+           "asr_provider": "t1", "asr_models": ["16k_en"], "asr_mode": "filetrans"}
     try:
         tr.transcribe(Path("media.mp4"), cfg, tmp_path, audio_url="")
         assert False, "expected PipelineCancelled from the segmented path"
@@ -518,6 +570,42 @@ if __name__ == "__main__":
     sys.exit(1 if failed else 0)
 
 
+def test_segmented_tencent_walks_engines_in_order(monkeypatch, tmp_path):
+    """Segmented tencent transcribe walks the selected engines in order.
+
+    A dead engine (FailedOperation.UserHasNoAmount — 欠费/未开通) falls
+    through to the next candidate and the result comes from the survivor.
+    """
+    import pipeline.tencent_asr as tc_mod
+    from conftest import _frontend_body  # noqa: F401 — shape reference only
+
+    calls: list[str] = []
+
+    def fake_native(part, secret_id="", secret_key="", region="", engine=""):
+        calls.append(engine)
+        if engine == "16k_en":
+            raise RuntimeError("FailedOperation.UserHasNoAmount")
+        return [{"start": 0.0, "end": 1.0, "text": "你好", "lang": "zh", "source": "asr"}]
+
+    monkeypatch.setattr(tc_mod, "transcribe_native", fake_native)
+    monkeypatch.setattr(tr, "probe_duration", lambda p: 100.0)
+    monkeypatch.setattr(tr, "extract_audio", lambda media, out: out)
+    monkeypatch.setattr(tr, "detect_silences", lambda wav: [])
+    monkeypatch.setattr(tr, "split_audio",
+                        lambda wav, out_dir, seg, cut_points=None: ([wav], [0.0]))
+    monkeypatch.setattr(tr, "_run", lambda cmd, timeout=3600: type(
+        "R", (), {"returncode": 1})())      # mp3 conversion fails -> parts kept
+
+    cfg = {"providers": [{"id": "t1", "kind": "tencent", "secret_id": "sid",
+                          "secret_key": "sk", "region": "r"}],
+           "asr_provider": "t1", "asr_models": ["16k_en", "16k_zh"],
+           "asr_mode": "segmented", "cache_enabled": False}
+    segs = tr.transcribe(tmp_path / "media.mp4", cfg, tmp_path)
+    assert calls == ["16k_en", "16k_zh"]
+    assert segs and segs[0]["text"] == "你好"
+    assert segs[0]["start"] == 0.0        # shift_to_wall with offset 0
+
+
 def test_tencent_without_mode_raises_loudly(monkeypatch, tmp_path):
     """There is no default submission path: "segmented" and "filetrans"
     differ in cost, concurrency and failure behaviour, so a missing choice
@@ -525,9 +613,8 @@ def test_tencent_without_mode_raises_loudly(monkeypatch, tmp_path):
     monkeypatch.setattr(tr, "probe_duration", lambda p: 100.0)
     cfg = {"providers": [{"id": "t1", "kind": "tencent", "api_key": "",
                           "secret_id": "sid", "secret_key": "sk",
-                          "app_id": "A", "region": "ap-guangzhou",
-                          "engine": "16k_en"}],
-           "asr_provider": "t1"}
+                          "app_id": "A", "region": "ap-guangzhou"}],
+           "asr_provider": "t1", "asr_models": ["16k_en"]}
     try:
         tr.transcribe(tmp_path / "media.mp4", cfg, tmp_path)
         assert False, "expected RuntimeError"

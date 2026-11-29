@@ -1,11 +1,13 @@
 """T31 (B3) OCR scene-aware sampling — unit tests with stubbed ffmpeg.
 
 No ffmpeg on this machine: detect_caption_changes is tested by stubbing
-subprocess.run with a pre-recorded showinfo stderr, everything else runs on
-pure synthetic data.
+subprocess.Popen with a fake process whose stdout carries the -progress
+stream and whose stderr carries a pre-recorded showinfo log, everything
+else runs on pure synthetic data.
 """
 from __future__ import annotations
 
+import io
 import subprocess
 from pathlib import Path
 from unittest.mock import patch
@@ -25,50 +27,102 @@ SHOWINFO_STDERR = (
     b"[Parsed_showinfo_3 @ 0x0] n:   3 pts: 104960 pts_time:10.496\n"  # out of order
 )
 
+PROGRESS_LINE = b"out_time_ms=5000000\n"      # ffmpeg names microseconds "ms"
 
-def _fake_run(returncode=0, stderr=SHOWINFO_STDERR):
-    def run(*args, **kwargs):
-        r = subprocess.CompletedProcess(args[0] if args else [], returncode)
-        r.stdout = b""
-        r.stderr = stderr
-        return r
-    return run
+captured: dict = {}
+
+
+class _FakeProc:
+    """A subprocess.Popen stand-in whose streams are already fully readable."""
+
+    def __init__(self, stdout: bytes = b"", stderr: bytes = SHOWINFO_STDERR,
+                 returncode: int = 0):
+        self.stdout = io.BytesIO(stdout)
+        self.stderr = io.BytesIO(stderr)
+        self._rc = returncode
+        self.returncode = returncode
+        self.killed = False
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9        # what a real killed ffmpeg reports
+
+
+def _fake_popen(stdout: bytes = PROGRESS_LINE, stderr: bytes = SHOWINFO_STDERR,
+                returncode: int = 0):
+    def popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        return _FakeProc(stdout=stdout, stderr=stderr, returncode=returncode)
+    return popen
 
 
 class TestDetectCaptionChanges:
     def test_parses_pts_time_sorted_deduped(self, tmp_path: Path):
-        with patch.object(subprocess, "run", _fake_run()):
+        with patch.object(subprocess, "Popen", _fake_popen()):
             times = ocr.detect_caption_changes(tmp_path / "v.mp4", tmp_path)
         # 12 appears twice? no — dedupe only; input 1.024, 4.608, 12, 10.496
         assert times == [1.024, 4.608, 10.496, 12.0]
 
+    def test_heartbeat_reaches_progress_cb(self, tmp_path: Path):
+        """The decoded media clock feeds a live tick — the scene scan used to
+        run silently for minutes and the run log looked hung."""
+        stdout = b"out_time_ms=1000000\nout_time_ms=50000000\n"
+        ticks: list[str] = []
+        # the heartbeat is gated on a >=2 s gap; advance the fake clock so
+        # both progress lines pass it
+        clock = {"t": 0.0}
+
+        def fake_monotonic():
+            clock["t"] += 3.0
+            return clock["t"]
+
+        with patch.object(subprocess, "Popen", _fake_popen(stdout=stdout)), \
+                patch.object(ocr._time_module, "monotonic", fake_monotonic):
+            ocr.detect_caption_changes(tmp_path / "v.mp4", tmp_path,
+                                       duration=100.0,
+                                       progress_cb=lambda p, m: ticks.append(m))
+        assert any("扫描字幕切换点… 1%" in m for m in ticks), ticks
+        assert any("扫描字幕切换点… 50%" in m for m in ticks), ticks
+        assert any("字幕扫描完成：4 个切换点" in m for m in ticks), ticks
+
     def test_nonzero_returncode_returns_empty(self, tmp_path: Path):
-        with patch.object(subprocess, "run", _fake_run(returncode=1)):
+        with patch.object(subprocess, "Popen", _fake_popen(returncode=1)):
             assert ocr.detect_caption_changes(tmp_path / "v.mp4", tmp_path) == []
 
     def test_ffmpeg_missing_returns_empty(self, tmp_path: Path):
-        def run(*args, **kwargs):
+        def popen(*args, **kwargs):
             raise FileNotFoundError("ffmpeg not found")
-        with patch.object(subprocess, "run", run):
+        with patch.object(subprocess, "Popen", popen):
             assert ocr.detect_caption_changes(tmp_path / "v.mp4", tmp_path) == []
 
-    def test_timeout_returns_empty(self, tmp_path: Path):
-        def run(*args, **kwargs):
-            raise subprocess.TimeoutExpired(cmd="ffmpeg", timeout=1800)
-        with patch.object(subprocess, "run", run):
-            assert ocr.detect_caption_changes(tmp_path / "v.mp4", tmp_path) == []
+    def test_watchdog_kills_overrun_and_returns_empty(self, tmp_path: Path):
+        """A scan exceeding the 1800 s budget is killed; nothing is returned."""
+        import pipeline.ocr as ocr_mod
+
+        proc_holder: dict = {}
+
+        def popen(cmd, **kwargs):
+            proc = _FakeProc(stdout=PROGRESS_LINE)
+            proc_holder["proc"] = proc
+            return proc
+
+        clock = {"t": 0.0}
+
+        def fake_monotonic():
+            clock["t"] += 2000.0    # first call = start, later calls far over
+            return clock["t"]
+
+        with patch.object(subprocess, "Popen", popen), \
+                patch.object(ocr_mod._time_module, "monotonic", fake_monotonic):
+            times = ocr.detect_caption_changes(tmp_path / "v.mp4", tmp_path)
+        assert times == []
+        assert proc_holder["proc"].killed, "the overrun ffmpeg must be killed"
 
     def test_vf_uses_detected_band(self, tmp_path: Path):
-        captured: dict = {}
-
-        def run(cmd, *a, **kw):
-            captured["cmd"] = cmd
-            r = subprocess.CompletedProcess(cmd, 0)
-            r.stdout = b""
-            r.stderr = b""
-            return r
-
-        with patch.object(subprocess, "run", run):
+        with patch.object(subprocess, "Popen", _fake_popen()):
             ocr.detect_caption_changes(tmp_path / "v.mp4", tmp_path,
                                        threshold=0.3, band=(0.70, 0.14))
         vf = captured["cmd"][captured["cmd"].index("-vf") + 1]
@@ -78,16 +132,7 @@ class TestDetectCaptionChanges:
         assert "crop=iw:ih*0.1400:0:ih*0.7000" in vf
 
     def test_vf_falls_back_to_bottom_strip(self, tmp_path: Path):
-        captured: dict = {}
-
-        def run(cmd, *a, **kw):
-            captured["cmd"] = cmd
-            r = subprocess.CompletedProcess(cmd, 0)
-            r.stdout = b""
-            r.stderr = b""
-            return r
-
-        with patch.object(subprocess, "run", run):
+        with patch.object(subprocess, "Popen", _fake_popen()):
             ocr.detect_caption_changes(tmp_path / "v.mp4", tmp_path)
         vf = captured["cmd"][captured["cmd"].index("-vf") + 1]
         fallback = ocr.FALLBACK_CROP
@@ -95,7 +140,7 @@ class TestDetectCaptionChanges:
 
     def test_cancel_raises(self, tmp_path: Path):
         from pipeline.transcribe import PipelineCancelled
-        with patch.object(subprocess, "run", _fake_run()):
+        with patch.object(subprocess, "Popen", _fake_popen()):
             with pytest.raises(PipelineCancelled):
                 ocr.detect_caption_changes(tmp_path / "v.mp4", tmp_path,
                                            should_cancel=lambda: True)

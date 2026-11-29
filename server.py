@@ -413,7 +413,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "ocr_max_frames": 80,         # 单次任务最多识别的帧数
     "ocr_min_change_gap": 0.8,    # 相邻字幕变化点最小间隔（秒），更近的变化被合并
     # 中间产物缓存（B5）：ASR/OCR 结果按媒体内容哈希落盘复用
-    "cache_enabled": True,
+    "cache_enabled": False,
     # 公网回调域名（如 Tailscale Funnel 地址）— filetrans 模式下厂商从这里
     # 下载音频（带签名临时 token，无需登录态）
     "public_base_url": "",
@@ -475,6 +475,31 @@ def load_config() -> dict[str, Any]:
         for role in ("chat", "asr", "vision"):
             if not cfg.get(f"{role}_model") and cfg.get(f"{role}_models"):
                 cfg[f"{role}_model"] = cfg[f"{role}_models"][0]
+        # Legacy single-engine migration: the tencent provider used to carry a
+        # single `engine` field. Engines are now a multi-select pool that lives
+        # in global_models[pid] and is referenced by the ASR role (asr_models)
+        # exactly like models. Carry the stored choice over once, then strip
+        # the old key — the value was the user's explicit pick, not a default.
+        migrated = False
+        for p in cfg.get("providers") or []:
+            if (p.get("kind") or "") != "tencent":
+                continue
+            eng = str(p.pop("engine", "") or "").strip()
+            if not eng:
+                continue
+            pid = p.get("id") or ""
+            pool = dict(cfg.get("global_models") or {})
+            lst = list(pool.get(pid) or [])
+            if eng not in lst:
+                lst.append(eng)
+            pool[pid] = lst
+            cfg["global_models"] = pool
+            if (cfg.get("asr_provider") or "") == pid and not (cfg.get("asr_models") or []):
+                cfg["asr_models"] = [eng]
+                cfg["asr_model"] = eng
+            migrated = True
+        if migrated:
+            save_config(cfg)
     return cfg
 
 
@@ -509,7 +534,6 @@ def get_provider_cfg(cfg: dict[str, Any], group: str) -> dict[str, Any]:
         "secret_key": prov.get("secret_key", ""),
         "app_id": prov.get("app_id", ""),
         "region": prov.get("region", ""),
-        "engine": prov.get("engine", ""),
     }
 
 
@@ -524,11 +548,16 @@ def _ensure_asr_provider_ready(cfg: dict[str, Any]) -> None:
     if kind == "tencent":
         if not (ap.get("secret_id") and ap.get("secret_key")):
             raise HTTPException(400, "转写 provider 未配置（腾讯云需 SecretId / SecretKey）")
-        # No default is substituted for these two: the engine decides whether the
-        # free monthly grant applies or the account is billed, and the region
-        # decides which endpoint is called. Missing -> tell the user, don't guess.
-        if not str(ap.get("engine") or "").strip():
-            raise HTTPException(400, "腾讯云识别引擎未配置：请到「设置 → API」里选择识别引擎")
+        # The engine pool lives in global_models[pid] and is referenced by the
+        # ASR role (asr_models), same as models. No default is substituted: the
+        # engine decides whether the free monthly grant applies or the account
+        # is billed, so an empty selection is an error that names the setting.
+        _engines = ([m for m in (cfg.get("asr_models") or []) if m]
+                    or ([cfg["asr_model"]] if cfg.get("asr_model") else []))
+        if not _engines:
+            raise HTTPException(
+                400, "腾讯云识别引擎未配置：请到「模型配置」页为该腾讯云 API 勾选识别引擎，"
+                     "再到「转写设置」页为「语音转写」选择至少一个")
         if not str(ap.get("region") or "").strip():
             raise HTTPException(400, "腾讯云地域未配置：请到「设置 → API」里选择地域")
     elif kind == "doubao":
@@ -827,20 +856,55 @@ def set_stage(cid: str, stage: str, detail: str = "", progress: float | None = N
 # 1.5s per course keeps the log feeling live without one line per worker
 # callback (a 80-frame OCR pass would otherwise add 80 lines).
 RUNLOG_TICK_MIN_GAP = 1.5
+# A tick whose overall progress barely moved is noise, not news: 抽帧 advances
+# ~0.002 per frame and the caption-band scan ~0.01 per heartbeat, so the 1.5s
+# gate alone still printed a line every ~2s for minutes (30+ lines for one
+# extraction pass). The log only records ticks that moved the bar by at least
+# RUNLOG_TICK_STEP (or a stage change); the panel keeps every tick.
+RUNLOG_TICK_STEP = 0.02
 _RUNLOG_TICK_LOCK = threading.Lock()
 _RUNLOG_TICK_AT: dict[str, float] = {}
+# (cid) -> (stage, pct) of the last tick the log actually accepted.
+_RUNLOG_TICK_LAST: dict[str, tuple[str, float]] = {}
+# A tick suppressed by the rate limit is kept here (latest wins) and flushed
+# right before the next tick that passes the gate. Dropping it entirely used
+# to leave the log's last line BEHIND the live panel: the panel showed
+# "字幕区域已定位…" while the log still read "已采样 11/12 帧".
+# (cid) -> (timestamp, entry); a stale pending entry is discarded instead of
+# flushed so old state can never leak into a much later run.
+_RUNLOG_TICK_PENDING: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
 def runlog_progress(cid: str, stage: str, msg: str,
                     progress: float | None = None, level: str = "info") -> None:
-    """Append one in-stage progress line, rate-limited per course."""
+    """Append one in-stage progress line, rate-limited per course.
+
+    Two gates, cheapest first: a step gate (the bar must have moved
+    RUNLOG_TICK_STEP since the last *logged* tick, or the stage changed) and
+    the 1.5s time gate. Step-gated ticks are dropped, not deferred — they are
+    noise by definition; time-gated ticks still go through the pending flush.
+    """
     if not (msg or "").strip():
         return
     now = time.time()
     with _RUNLOG_TICK_LOCK:
+        last = _RUNLOG_TICK_LAST.get(cid)
+        if (last and last[0] == stage and progress is not None
+                and abs(progress - last[1]) < RUNLOG_TICK_STEP):
+            return
+        _RUNLOG_TICK_LAST[cid] = (stage, progress if progress is not None
+                                  else (last[1] if last else 0.0))
         if now - _RUNLOG_TICK_AT.get(cid, 0.0) < RUNLOG_TICK_MIN_GAP:
+            _RUNLOG_TICK_PENDING[cid] = (now, {
+                "stage": stage, "level": level, "message": msg,
+                "detail": msg, "progress": progress,
+            })
             return
         _RUNLOG_TICK_AT[cid] = now
+        pending = _RUNLOG_TICK_PENDING.pop(cid, None)
+    if (pending and now - pending[0] <= RUNLOG_TICK_MIN_GAP * 2
+            and pending[1].get("message") != msg):
+        append_runlog(cid, pending[1])
     append_runlog(cid, {
         "stage": stage, "level": level, "message": msg,
         "detail": msg, "progress": progress,
@@ -991,7 +1055,11 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
                 _ap = get_provider_cfg(cfg, "asr")
                 _kind = _ap.get("kind") or "openai"
                 if _kind == "tencent":
-                    _asr_label = (f"腾讯云 · {_ap.get('engine') or '?'}"
+                    _engines = ([m for m in (cfg.get("asr_models") or []) if m]
+                                or ([cfg["asr_model"]] if cfg.get("asr_model") else []))
+                    _eng_head = _engines[0] if _engines else "?"
+                    _eng_more = f" 等{len(_engines)}个引擎" if len(_engines) > 1 else ""
+                    _asr_label = (f"腾讯云 · {_eng_head}{_eng_more}"
                                   f" · {_ap.get('region') or '?'}")
                 elif _kind == "doubao":
                     _asr_label = "豆包"
@@ -1242,8 +1310,10 @@ async def put_config(request: Request):
                     p.get("secret_key"), prev.get("secret_key", ""))
                 # absent = keep, "" = clear — the same contract as api_key.
                 # The old `p.get(f) or prev.get(f)` fallback resurrected a
-                # stored value, so a saved engine could never be un-set.
-                for f in ("app_id", "region", "engine"):
+                # stored value, so a saved value could never be un-set.
+                # `engine` is gone from providers: engines are a multi-select
+                # pool in global_models (load_config migrates the legacy key).
+                for f in ("app_id", "region"):
                     if f in p:
                         entry[f] = str(p[f] or "").strip()
                     else:

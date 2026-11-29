@@ -563,6 +563,10 @@ def shift_to_wall(
     for s in segments:
         s["start"] = float(s.get("start", 0) or 0) + part_start
         s["end"] = float(s.get("end", 0) or 0) + part_start
+        spans = s.get("speech")
+        if spans:
+            s["speech"] = [[float(ws) + part_start, float(we) + part_start]
+                           for ws, we in spans]
     return segments
 
 
@@ -1020,6 +1024,21 @@ def _provider(cfg: dict[str, Any]) -> dict[str, Any]:
     model = cfg.get("asr_model") or "whisper-1"
 
     kind = prov.get("kind") or "openai"
+    engines: list[str] = []
+    if kind == "tencent":
+        # Engines are the tencent provider's "models": a multi-select pool
+        # curated on the model page (global_models[pid]), picked per role on
+        # the settings page (asr_models). No default is substituted — the
+        # engine decides whether the free monthly grant applies or the
+        # account is billed, so an empty selection is an error that names
+        # the setting.
+        engines = [m for m in (cfg.get("asr_models") or []) if m]
+        if cfg.get("asr_model") and cfg["asr_model"] not in engines:
+            engines.insert(0, cfg["asr_model"])
+        if not engines:
+            raise RuntimeError(
+                "腾讯云识别引擎未配置：请到「模型配置」页为该腾讯云 API 勾选识别引擎，"
+                "再到「转写设置」页为「语音转写」选择至少一个")
     if kind == "tencent":
         mode = "tencent"
     elif kind == "doubao":
@@ -1045,7 +1064,8 @@ def _provider(cfg: dict[str, Any]) -> dict[str, Any]:
         "secret_key": prov.get("secret_key", ""),
         "app_id": prov.get("app_id", ""),
         "region": prov.get("region", ""),
-        "engine": prov.get("engine", ""),
+        # Ordered engine candidates (tencent only; empty for other kinds)
+        "engines": engines,
     }
 
 
@@ -1142,7 +1162,8 @@ def _transcribe_whole_file(
         # name the engine + region up front: when a run sits at 15% for two
         # minutes, "which engine is it even using" is the first question asked
         if mode == "tencent":
-            label = f"腾讯云 · {prov.get('engine') or '?'} · {prov.get('region') or '?'}"
+            label = (f"腾讯云 · {(prov.get('engines') or ['?'])[0]}"
+                     f" · {prov.get('region') or '?'}")
         elif mode == "doubao":
             label = "豆包 · 整段 URL"
         else:
@@ -1157,7 +1178,7 @@ def _transcribe_whole_file(
                 secret_id=prov.get("secret_id", ""),
                 secret_key=prov.get("secret_key", ""),
                 region=prov.get("region", ""),
-                engine=prov.get("engine", ""),
+                engine=(prov.get("engines") or [""])[0],
                 progress_cb=progress_cb,
                 note_cb=note_cb,
             )
@@ -1238,12 +1259,12 @@ def transcribe(
     # B5 result cache: the whole ASR pass is keyed on media content +
     # provider/model/mode; a re-generate with unchanged settings skips it.
     cache_key = None
-    if cfg.get("cache_enabled", True):
+    if cfg.get("cache_enabled"):
         try:
             from pipeline import cache as cache_mod
             cache_key = cache_mod.make_key(media_path, {
                 "kind": "asr", "mode": mode, "model": model,
-                "asr_mode": asr_mode, "engine": prov.get("engine", ""),
+                "asr_mode": asr_mode, "engine": ",".join(prov.get("engines") or []),
                 "base_url": base_url,
             })
             hit = cache_mod.load("asr", cache_key,
@@ -1357,25 +1378,36 @@ def transcribe(
             segs, _used = audio_transcribe_with_failover(cfg, parts[i])
             return segs
         if mode == "tencent":
-            # Tencent uses TC3 signing + an async task, so it has its own path
+            # Tencent uses TC3 signing + an async task. The selected engines
+            # (asr_models) are walked in order — a dead engine (欠费/未开通/
+            # 下线) falls through to the next candidate, anything else aborts
+            # so a real problem is not masked by failover.
             from pipeline import tencent_asr
-            try:
-                segs = tencent_asr.transcribe_native(
-                    parts[i],
-                    secret_id=prov.get("secret_id", ""),
-                    secret_key=prov.get("secret_key", ""),
-                    region=prov.get("region", ""),
-                    engine=prov.get("engine", ""),
-                )
-            except Exception as exc:  # noqa: BLE001
-                from pipeline.lesson import note_model_result
-                note_model_result(prov.get("provider_id", ""), model, False, str(exc)[:160])
-                raise
+            from pipeline.lesson import note_model_result, _is_model_dead
+            last_err: Exception | None = None
+            segs: list[dict[str, Any]] | None = None
+            for eng in prov.get("engines") or []:
+                try:
+                    segs = tencent_asr.transcribe_native(
+                        parts[i],
+                        secret_id=prov.get("secret_id", ""),
+                        secret_key=prov.get("secret_key", ""),
+                        region=prov.get("region", ""),
+                        engine=eng,
+                    )
+                except Exception as exc:  # noqa: BLE001 — mark, maybe walk on
+                    note_model_result(prov.get("provider_id", ""), eng, False, str(exc)[:160])
+                    last_err = exc
+                    if not _is_model_dead(str(exc)):
+                        raise
+                    continue
+                note_model_result(prov.get("provider_id", ""), eng, True)
+                break
+            if segs is None:
+                raise RuntimeError(f"所有识别引擎均失败: {last_err}")
             for s in segs:
                 if not s.get("lang"):
                     s["lang"] = detect_lang(s["text"])
-            from pipeline.lesson import note_model_result
-            note_model_result(prov.get("provider_id", ""), model, True)
             return segs
         with httpx.Client(timeout=httpx.Timeout(connect=15, read=300, write=120, pool=15)) as client:
             try:

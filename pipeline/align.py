@@ -63,6 +63,75 @@ SIM_WEIGHT = 0.85
 # stays unclaimed so it may still fill a genuine hole in the audio.
 SIM_FLOOR = 0.4
 
+# Captions lead or trail the voice by a few hundred milliseconds; word spans
+# are exact speech, so trim against them padded by this much on each side.
+WORD_PAD = 0.35
+
+# A single "word" longer than this is not speech evidence — it is the
+# recogniser smearing seconds of garbled street noise into one token
+# (observed live: "yeahik" spanning 2.07-6.80 s). Cap every word interval
+# before it is trusted for trimming; the raw values stay in the segment.
+WORD_MAX_DUR = 2.0
+
+# A caption this deeply covered by one sentence's spoken words IS that
+# utterance's caption even when the wording diverges (ASR mishearings on
+# noisy street audio score well below SIM_FLOOR) — hand it to the arbiter.
+RESCUE_COVERAGE = 0.6
+
+# Tighten a sentence slot to its word coverage only when the unspoken
+# interior is at least this wide — below that the span and its words agree
+# closely enough that tightening just churns timestamps.
+WORD_TIGHTEN_MIN = 1.5
+
+# >= BLOB_MIN_CAPTIONS unclaimed, sentence-like captions fully buried inside
+# one unpaired sentence's span (± BLOB_SPAN_TOL), with at least half of them
+# barely covered by the sentence's own words, mean the recogniser garbled
+# the whole utterance (street noise smeared into one token string) while the
+# burned captions carry the real words. The sentence is rebuilt from the
+# caption sequence in one arbiter call. A single buried caption is the
+# rescue path's job instead.
+BLOB_MIN_CAPTIONS = 2
+BLOB_COVERAGE = 0.5
+BLOB_SPAN_TOL = 1.0
+BLOB_SANITY = 0.3
+
+
+def _speech_of(seg: dict[str, Any]) -> list[tuple[float, float]]:
+    """Fine-grained speech intervals of one ASR sentence.
+
+    Word-level spans when the recogniser returned them — each capped at
+    WORD_MAX_DUR (garble blobs are not evidence of continuous speech) and
+    padded by WORD_PAD; otherwise the sentence span itself. Every caller
+    must tolerate an empty result by falling back to the sentence span.
+    """
+    spans = seg.get("speech") or []
+    out = []
+    for ws, we in spans:
+        ws, we = float(ws), float(we)
+        if we <= ws:
+            continue
+        we = min(we, ws + WORD_MAX_DUR)
+        out.append((max(0.0, ws - WORD_PAD), we + WORD_PAD))
+    if not out:
+        return [(float(seg["start"]), float(seg["end"]))]
+    return out
+
+
+def _covered(span: tuple[float, float],
+             intervals: list[tuple[float, float]]) -> float:
+    """Fraction of ``span`` covered by the union of ``intervals``."""
+    start, end = span
+    if end <= start:
+        return 0.0
+    total = 0.0
+    cursor = start
+    for ws, we in sorted(intervals):
+        lo, hi = max(cursor, ws), min(end, we)
+        if hi > lo:
+            total += hi - lo
+            cursor = hi
+    return total / (end - start)
+
 
 def _source_weight(seg: dict[str, Any]) -> int:
     return _SOURCE_WEIGHT.get(str(seg.get("source", "")), 1)
@@ -226,6 +295,11 @@ def merge_asr_fragments(segments: list[dict[str, Any]], max_dur: float = 8.0, ma
                 joiner = ""
             buf["text"] = buf["text"] + joiner + text
             buf["end"] = seg["end"]
+            # keep every word interval of both halves — the union is the
+            # merged sentence's real speech evidence
+            if buf.get("speech") or seg.get("speech"):
+                buf["speech"] = sorted(
+                    (buf.get("speech") or []) + (seg.get("speech") or []))
         else:
             merged.append(buf)
             buf = dict(seg)
@@ -250,15 +324,31 @@ def split_long_segment(seg: dict[str, Any], max_chars: int = 120) -> list[dict[s
     buf_text = ""
     buf_start = t
     consumed = 0
+    # word intervals follow the piece that contains their midpoint — they are
+    # real audio evidence and must not be stretched by a proportional split
+    speech = [list(map(float, w)) for w in (seg.get("speech") or [])]
     for p in pieces:
         buf_text += (" " if buf_text and seg["lang"] == "en" else "") + p
         consumed += len(p)
         if len(buf_text) >= max_chars:
             sub_end = seg["start"] + dur * consumed / total
-            out.append({**seg, "start": buf_start, "end": sub_end, "text": buf_text.strip()})
+            piece = {**seg, "start": buf_start, "end": sub_end, "text": buf_text.strip()}
+            own = [w for w in speech
+                   if buf_start <= (w[0] + w[1]) / 2 < sub_end]
+            if own:
+                piece["speech"] = own
+            else:
+                piece.pop("speech", None)
+            out.append(piece)
             buf_text, buf_start = "", sub_end
     if buf_text.strip():
-        out.append({**seg, "start": buf_start, "end": seg["end"], "text": buf_text.strip()})
+        piece = {**seg, "start": buf_start, "end": seg["end"], "text": buf_text.strip()}
+        own = [w for w in speech if (w[0] + w[1]) / 2 >= buf_start]
+        if own:
+            piece["speech"] = own
+        else:
+            piece.pop("speech", None)
+        out.append(piece)
     return out
 
 
@@ -454,9 +544,12 @@ def _fuse_asr_anchored(
 ) -> list[dict[str, Any]]:
     """The one fusion path: the AUDIO owns the timeline, the CAPTIONS own the words.
 
-    Time axis — every sentence keeps the span the recogniser gave it. ASR is
-    the only channel that hears where speech starts and stops, so a caption
-    may never stretch or shrink it. The previous code let a cue's span
+    Time axis — every sentence keeps the span the recogniser gave it, with
+    one exception: when the engine also returned word timestamps and the
+    span far outruns them (a whole utterance block merged into one
+    "sentence"), the slot shrinks to the word coverage. ASR is the only
+    channel that hears where speech starts and stops, so a caption may
+    never stretch or shrink it. The previous code let a cue's span
     overwrite the ASR span; a 15.27 s caption blob then swallowed the four
     ASR sentences sitting inside it (they were dropped as "contained"), which
     is how a sentence the recogniser had transcribed perfectly — "I worked
@@ -475,9 +568,17 @@ def _fuse_asr_anchored(
     a blanket promotion.
 
     holes — a caption no ASR sentence claims may fill audio the recogniser
-    did not segment: it is trimmed against every ASR span and emitted only if
-    a meaningful remainder survives. Coverage is never thrown away, and
-    speech is never overwritten.
+    did not segment: it is trimmed against every sentence's WORD-LEVEL speech
+    intervals (falling back to the sentence span) and emitted only if a
+    meaningful remainder survives. Coverage is never thrown away, and speech
+    is never overwritten.
+
+    blobs — when one unpaired sentence's span buries >= 2 unclaimed captions
+    that its own words barely cover, the recogniser garbled the whole
+    utterance (noise smeared into one token string). The sentence slot is
+    then REPLACED by one rebuilt line per buried caption, timed by the
+    captions, in a single arbiter call; on any failure the garbled slot
+    stays and the captions fall back to hole-fill.
 
     Which cue belongs to which sentence is decided once, globally, by
     ``_align_cues`` — order-aware and tolerant of a track that runs ahead of
@@ -530,28 +631,122 @@ def _fuse_asr_anchored(
                 "sub_text": cue["text"],
             })
 
+    # Blob candidates: an unpaired sentence whose whole span is buried under
+    # >= BLOB_MIN_CAPTIONS unclaimed, sentence-like captions that its own
+    # words do NOT cover. That shape is not a mishearing (rescue handles a
+    # single buried caption) — it is the recogniser smearing seconds of
+    # noise into one garbled token string ("Yeah yeahik yeah real quick
+    # yeah") while the burned captions carry the real words. The whole
+    # sentence is rebuilt from the caption sequence after the pairwise
+    # arbiter pass; the buried cues are held back from rescue meanwhile.
+    blob_cases: list[dict[str, Any]] = []
+    blob_sents: set[int] = set()
+    blob_cues: set[int] = set()
+    for i, seg in enumerate(asr):
+        if i in pairs or not seg.get("speech"):
+            continue
+        s_start, s_end = float(seg["start"]), float(seg["end"])
+        buried: list[int] = []
+        for j, cue in enumerate(cues):
+            if j in used or _is_decorative(cue) or not _is_sentence_like(cue["text"]):
+                continue
+            c_start, c_end = float(cue["start"]), float(cue["end"])
+            if c_start < s_start - BLOB_SPAN_TOL or c_end > s_end + BLOB_SPAN_TOL:
+                continue
+            buried.append(j)
+        if len(buried) < BLOB_MIN_CAPTIONS:
+            continue
+        uncovered = [j for j in buried
+                     if _covered((float(cues[j]["start"]), float(cues[j]["end"])),
+                                 _speech_of(seg)) < BLOB_COVERAGE]
+        if len(uncovered) * 2 < len(buried):    # at least half must be uncovered
+            continue
+        blob_cases.append({"i": i, "cues": buried})
+        blob_sents.add(i)
+        blob_cues.update(buried)
+
+    # Rescue: a caption that sits deep inside one sentence's spoken words is
+    # that utterance's caption even when the wording diverges below SIM_FLOOR
+    # (a misheard "Yeah yeahik yeah real quick yeah" against a legible
+    # "can I interview you one minute very quick"). The similarity matcher
+    # will never pair those; the arbiter judges them instead.
+    rescued: set[int] = set()
+    for j, cue in enumerate(cues):
+        if (j in used or j in blob_cues or _is_decorative(cue)
+                or not _is_sentence_like(cue["text"])):
+            continue
+        c_start, c_end = float(cue["start"]), float(cue["end"])
+        if c_end - c_start < 0.8:
+            continue
+        best_i, best_cov = None, RESCUE_COVERAGE
+        for i, seg in enumerate(asr):
+            if i in blob_sents:
+                continue
+            cov = _covered((c_start, c_end), _speech_of(seg))
+            if cov > best_cov:
+                best_i, best_cov = i, cov
+        if best_i is None or best_i in rescued:
+            continue
+        rescued.add(best_i)
+        used.add(j)
+        seg = asr[best_i]
+        ambiguous.append({
+            "asr": seg["text"],
+            "caption": cue["text"],
+            "slot": results[best_i],
+            "seg": {**seg, "caption_translation": cue.get("caption_translation", "")},
+            "sub_text": cue["text"],
+        })
+
+    # Tighten slots whose sentence span far outruns its own words. Tencent
+    # merges a whole utterance block into one sentence: StartMs..EndMs covers
+    # 11 s while the words occupy 3 s. The words are the recogniser's own
+    # finest audio evidence; leaving the unspoken interior on the timeline
+    # would fight the hole-fill captions in canonicalize_timeline (the
+    # "contained caption trims its container" rule would then pop the whole
+    # sentence). Only ever shrinks, and only when the saving is substantial.
+    for i, seg in enumerate(asr):
+        if not seg.get("speech"):
+            continue
+        spans = _speech_of(seg)             # capped + padded
+        lo = max(float(seg["start"]), min(ws for ws, _we in spans))
+        hi = min(float(seg["end"]), max(we for _ws, we in spans))
+        if hi > lo and (float(seg["end"]) - float(seg["start"])) - (hi - lo) >= WORD_TIGHTEN_MIN:
+            results[i]["start"], results[i]["end"] = max(0.0, lo), hi
+
     if ambiguous:
         _arbiter_resolve(ambiguous, results, cfg)
 
-    offsets = [(s["start"], s["end"]) for s in asr]
+    if blob_cases:
+        _apply_blob_rebuild(blob_cases, asr, cues, results, used, cfg)
+
     # A caption may only fill a hole INSIDE the speech region — a gap between
     # spoken sentences. Cards at 0:00 and after the last sentence have no
     # audio behind them, so they are not sentences, however legible they are.
+    # The REGION stays sentence-span based (coarse): a sentence that began
+    # before its first word must still admit captions for the speech the
+    # recogniser entirely failed to transcribe. The TRIM below is where the
+    # word-level precision applies.
     speech_start = min((s["start"] for s in asr), default=0.0)
     speech_end = max((s["end"] for s in asr), default=0.0)
+
     for i, cue in enumerate(cues):
         if i in used or _is_decorative(cue) or not _is_sentence_like(cue["text"]):
             continue
         start, end = float(cue["start"]), float(cue["end"])
         if start < speech_start - 2.0 or end > speech_end + 2.0:
             continue
-        for s_start, s_end in offsets:
-            if s_end <= start or s_start >= end:
-                continue
-            if s_start - start >= end - s_end:
-                end = s_start           # speech begins before the cue ends
-            else:
-                start = s_end           # speech ends before the cue starts
+        # trim against word-level speech, not the sentence span: a sentence
+        # that spans 11 s while its words occupy 3 s must not swallow the
+        # captions living in its silent interior
+        for s in asr:
+            for w_start, w_end in _speech_of(s):
+                if w_end <= start or w_start >= end:
+                    continue
+                if w_start - start >= end - w_end:
+                    end = w_start           # speech begins before the cue ends
+                else:
+                    start = w_end           # speech ends before the cue starts
         if end - start < 0.8 or end - start > HOLE_MAX_GAP:
             continue
         results.append({
@@ -579,6 +774,9 @@ def _finalize_results(
         ct = seg.pop("caption_translation", "") or ""
         if ct and not seg.get("translation"):
             seg["translation"] = ct
+        # word-level intervals did their job in fusion; they are 10x the size
+        # of the sentence and mean nothing to the reader
+        seg.pop("speech", None)
         seg["lang"] = detect_lang(seg["text"])
     results.sort(key=lambda x: x["start"])
     # defensive dedupe: identical time+text pairs would render as doubled
@@ -687,15 +885,126 @@ def _arbiter_resolve(ambiguous: list[dict[str, Any]], results: list[dict[str, An
             if not text or k < 0 or k >= len(ambiguous):
                 continue
             a = ambiguous[k]
-            merged = _similarity(text, a["asr"])
-            if merged >= 0.3:   # sanity: the arbiter shouldn't invent new content
+            # sanity: the arbiter shouldn't invent new content. Compare with
+            # BOTH sides — rescue entries exist precisely because the ASR
+            # text is a mishearing, so a correct verdict may share almost
+            # nothing with it while matching the caption closely.
+            merged = max(_similarity(text, a["asr"]),
+                         _similarity(text, a["caption"]))
+            if merged >= 0.3:
                 slot = a["slot"]
+                # base = the slot AS IT IS NOW (its span may have been
+                # tightened to word coverage); never resurrect the original
+                # wide sentence span from a["seg"]
+                base = {k: v for k, v in slot.items() if k != "speech"}
                 slot.clear()
                 slot.update({
-                    **a["seg"],
+                    **base,
                     "text": text,
                     "source": "arbitrated",
                     "uncertain": False,
+                    "caption_translation": a["seg"].get("caption_translation", ""),
                 })
+    except Exception:  # noqa: BLE001
+        return
+
+
+def _blob_prompt(cases: list[dict[str, Any]],
+                 asr: list[dict[str, Any]],
+                 cues: list[dict[str, Any]]) -> str:
+    items = []
+    for k, case in enumerate(cases):
+        caps = ",\n      ".join(
+            json.dumps(cues[j]["text"], ensure_ascii=False) for j in case["cues"])
+        items.append(
+            f'{{"id": {k}, "asr": {json.dumps(asr[case["i"]]["text"], ensure_ascii=False)}, '
+            f'"captions": [{caps}]}}')
+    return (
+        "以下是同一段视频里的语音转写句子，在嘈杂环境下整句识别成了乱码。"
+        "每句附带了画面烧录字幕（按出现顺序排列），字幕才是这句话的真实内容，"
+        "可能对应几条连续的短句。请按字幕顺序逐条重建话语原文。\n"
+        "规则：以字幕文本为准，只修复明显的识别噪声（错听、多写、漏写的词），"
+        "不要编造字幕里没有的内容；输出的 texts 必须与 captions 一一对应、条数相同。\n"
+        '输出严格 JSON 数组：[{"id": 0, "texts": ["...", ...]}, ...]，不要解释。\n\n'
+        "[" + ",\n".join(items) + "]"
+    )
+
+
+def _apply_blob_rebuild(
+    cases: list[dict[str, Any]],
+    asr: list[dict[str, Any]],
+    cues: list[dict[str, Any]],
+    results: list[dict[str, Any]],
+    used: set[int],
+    cfg: dict[str, Any] | None = None,
+) -> None:
+    """Replace garbled ASR sentences with rebuilt lines from their buried
+    captions (one chat call for all cases, best-effort).
+
+    At call time ``results`` holds exactly one slot per ASR sentence
+    (index == asr index). A case that passes sanity drops its slot and
+    appends one arbitrated entry per buried caption, timed by the caption;
+    the captions are marked used so hole-fill cannot duplicate them. A case
+    that fails keeps the original slot and leaves its captions to hole-fill.
+    """
+    if not cfg:
+        return
+    try:
+        from pipeline.lesson import chat_with_failover, _extract_json
+    except ImportError:
+        return
+    prompt = _blob_prompt(cases, asr, cues)
+    try:
+        with httpx.Client(timeout=httpx.Timeout(connect=15, read=120, write=30, pool=15)) as client:
+            reply, _used = chat_with_failover(cfg, [{"role": "user", "content": prompt}],
+                                              max_tokens=4000, temperature=0)
+    except Exception:  # noqa: BLE001 — rebuild is opportunistic
+        return
+    try:
+        parsed = _extract_json(reply)
+        if not isinstance(parsed, list):
+            return
+        by_id: dict[int, Any] = {}
+        for item in parsed:
+            if not isinstance(item, dict):
+                continue
+            try:
+                by_id[int(item.get("id"))] = item.get("texts")
+            except (ValueError, TypeError):
+                continue
+        drop: set[int] = set()
+        rebuilt_stats = 0
+        for k, case in enumerate(cases):
+            texts = by_id.get(k)
+            if not isinstance(texts, list):
+                continue
+            lines = [str(t or "").strip() for t in texts]
+            if len(lines) != len(case["cues"]) or any(not t for t in lines):
+                continue
+            # sanity: each rebuilt line must still be recognizably its caption
+            if any(_similarity(t, cues[j]["text"]) < BLOB_SANITY
+                   for t, j in zip(lines, case["cues"])):
+                continue
+            drop.add(case["i"])
+            rebuilt_stats += 1
+            for t, j in zip(lines, case["cues"]):
+                cue = cues[j]
+                used.add(j)
+                results.append({
+                    "start": float(cue["start"]), "end": float(cue["end"]),
+                    "text": t,
+                    "lang": cue.get("lang") or "en",
+                    "source": "arbitrated",
+                    "caption_translation": cue.get("caption_translation", ""),
+                    "uncertain": False,
+                })
+        if drop:
+            # drop the garbled slots; keep anything appended after the
+            # per-sentence block (defensive — there is none today)
+            results[:] = [r for idx, r in enumerate(results)
+                          if idx >= len(asr) or idx not in drop]
+        stats = (cfg or {}).get("_fuse_stats")
+        if isinstance(stats, dict):
+            stats["blob"] = rebuilt_stats
     except Exception:  # noqa: BLE001
         return

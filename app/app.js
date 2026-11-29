@@ -1514,6 +1514,22 @@ function renderSettings() {
   let providers = [];
   let cfgCache = null;
   let modelCache = {};            // provider_id -> {models, asr_models}
+  // Tencent recognition-engine catalog — free-quota engines first (the 10h/
+  // monthly grant only covers 基础版), then the per-second billed 大模型版.
+  // Inside each group the best English engine leads. These live in
+  // global_models[pid] exactly like an OpenAI-compatible provider's models:
+  // checkboxes curate the pool here, the 转写设置 page picks from it.
+  const TC_ENGINES = [
+    ["16k_en", "英语 · 基础版 · 免费"],
+    ["16k_zh-PY", "中英粤混合 · 基础版 · 免费"],
+    ["16k_zh", "普通话 · 基础版 · 免费"],
+    ["16k_en_large", "英语大模型 · 大模型版 · 收费"],
+    ["16k_zh_en_2.0", "中英大模型 2.0 · 大模型版 · 收费"],
+    ["16k_zh_en", "中英大模型 1.0 · 大模型版 · 收费"],
+    ["16k_multi_lang", "多语种 · 大模型版 · 收费"],
+  ];
+  const tcEngineLabel = (code) =>
+    (TC_ENGINES.find(([v]) => v === code) || [code, code])[1];
   $app.innerHTML = shell("settings", `
     <div class="page settings-split mc-page">
       <h1>模型配置</h1>
@@ -1779,6 +1795,7 @@ function renderSettings() {
     // always rendered: typing before the first fetch must still show the
     // "no match — fetch the list first" hint instead of nothing at all
     const comboList = `<div class="mp-combo-list" hidden></div>`;
+    const mpHint = `<div class="mp-hint" style="margin-top:10px">ⓘ 先点「确定」保存提供商，然后就可以在这里获取和勾选它的模型。</div>`;
     const poolHtml = p.id ? `
       <div class="mp-divider"></div>
       <div class="probe-row">
@@ -1802,7 +1819,19 @@ function renderSettings() {
           <button class="mp-add" disabled>＋ 添加</button>
         </div>
         <div class="mp-hint">勾选 = 全局可用；各环节用哪些模型在「转写设置」页配置。</div>
-      </div>` : `<div class="mp-hint" style="margin-top:10px">ⓘ 先点「确定」保存提供商，然后就可以在这里获取和勾选它的模型。</div>`;
+      </div>` : mpHint;
+    // Tencent engine pool: same global-pool logic as OpenAI-compatible
+    // models — global_models[pid] holds the curated engines in failover order.
+    const engPool = globalPool[pid] || [];
+    const tcEngineRows = engPool.length ? engPool.map((code, i) => `
+      <div class="mp-item" data-eng="${esc(code)}">
+        <span class="mp-idx">${i + 1}</span>
+        <span class="mp-name" title="${esc(code)}">${esc(tcEngineLabel(code))}</span>
+        <button class="mp-up" data-eng-up="${i}" title="上移" ${i === 0 ? "disabled" : ""}>▲</button>
+        <button class="mp-del" data-eng-del="${i}" title="移除">✕</button>
+      </div>`).join("")
+      : `<div class="mp-empty">还没有选择识别引擎 — 从下方列表「＋ 添加」；可多选，转写时按顺序兜底。</div>`;
+    const tcEngineRest = TC_ENGINES.filter(([v]) => !engPool.includes(v));
 
     wrap.innerHTML = `
       <div class="prov-detail">
@@ -1829,31 +1858,17 @@ function renderSettings() {
             ${["ap-guangzhou", "ap-shanghai", "ap-beijing", "ap-chengdu", "ap-nanjing"].map((r) =>
               `<option value="${r}"${p.region === r ? " selected" : ""}>${r}</option>`).join("")}
           </select></div>
-        <div class="form-row"><label>识别引擎</label>
-          <select class="p-engine">
-            <option value=""${!p.engine ? " selected" : ""}>请选择识别引擎</option>
-            ${[
-              // free tier first (the 10h/month grant only covers 基础版 engines),
-              // then the 大模型版 ones which are billed per audio second.
-              // Inside each group the best English engine leads: this app is
-              // mostly used on English material, and 16k_en is the dedicated
-              // English model — 中英粤混合 (16k_zh-PY) is a compromise that
-              // garbles English homophones.
-              // Short labels on purpose: the free-quota hours are spelled out in
-              // the hint below, repeating them here overflowed the narrow
-              // three-column layout. Nothing is preselected: the engine decides
-              // whether the free grant applies, so it must be an explicit choice.
-              ["16k_en", "英语 · 基础版 · 免费"],
-              ["16k_zh-PY", "中英粤混合 · 基础版 · 免费"],
-              ["16k_zh", "普通话 · 基础版 · 免费"],
-              ["16k_en_large", "英语大模型 · 大模型版 · 收费"],
-              ["16k_zh_en_2.0", "中英大模型 2.0 · 大模型版 · 收费"],
-              ["16k_zh_en", "中英大模型 1.0 · 大模型版 · 收费"],
-              ["16k_multi_lang", "多语种 · 大模型版 · 收费"],
-            ].map(([v, label]) =>
-              `<option value="${v}"${p.engine === v ? " selected" : ""}>${label}</option>`).join("")}
-          </select></div>
-        <div class="mp-hint">ⓘ 每月赠送 10 小时免费额度，仅基础版引擎可用（16k_en / 16k_zh-PY / 16k_zh）；大模型版按量计费、不含免费额度。纯英语内容选 <b>16k_en</b> 最准；中英混说才选 16k_zh-PY。识别引擎与地域都要你自己选，没选就转写会直接报错，不会自动套用默认值。切段直传走数据直传（≤3.6MB/段）；「整段 URL 识别」模式则给腾讯一个带签名的临时下载地址，无大小上限。</div>
+        ${p.id ? `
+        <div class="form-row"><label>识别引擎（可多选，按顺序兜底）</label>
+          <div class="mp-list">${tcEngineRows}</div>
+          ${tcEngineRest.length ? `
+          <div class="mp-list" style="margin-top:6px">${tcEngineRest.map(([v, label]) =>
+            `<div class="mp-item"><span class="mp-name">${esc(label)}</span>
+             <button class="mp-test" data-eng-add="${esc(v)}" title="加入全局引擎列表">＋ 添加</button></div>`).join("")}</div>
+          ` : ""}
+        </div>
+        <div class="mp-hint">ⓘ 这里勾选的引擎就是该 API 的<b>全局可用引擎</b>，可多选；第一个是主引擎，转写失败自动按顺序换下一个。每月赠送 10 小时免费额度，仅基础版引擎可用（16k_en / 16k_zh-PY / 16k_zh）；大模型版按量计费、不含免费额度。纯英语内容选 <b>16k_en</b> 最准；中英混说才选 16k_zh-PY。「转写设置」页的语音转写直接引用这里的选择。地域要你自己选，没选就转写会直接报错，不会自动套用默认值。切段直传走数据直传（≤3.6MB/段）；「整段 URL 识别」模式则给腾讯一个带签名的临时下载地址，无大小上限。</div>
+        ` : `<div class="mp-hint" style="margin-top:10px">ⓘ 先点「确定」保存提供商，然后就可以在这里勾选识别引擎（可多选）。</div>`}
         ` : isDoubao ? `
         <div class="form-row"><label>API Key</label>
           <input class="p-key" type="password" value="${esc(p.api_key)}" placeholder="火山引擎 API Key（新版鉴权只填此项）"></div>
@@ -1886,6 +1901,31 @@ function renderSettings() {
       drawProviderDetail();
     };
 
+    // ---- tencent engine pool mutations (same contract as the model pool) --
+    // every mutation persists immediately via saveModelsPage, then re-renders
+    const engineMutated = async (mutate) => {
+      const pool = [...(globalPool[pid] || [])];
+      mutate(pool);
+      if (pool.length) globalPool[pid] = pool;
+      else delete globalPool[pid];
+      await saveModelsPage();
+      drawProviderDetail();
+    };
+    wrap.querySelectorAll("[data-eng-add]").forEach((btn) => {
+      btn.onclick = () => engineMutated((pool) => {
+        if (!pool.includes(btn.dataset.engAdd)) pool.push(btn.dataset.engAdd);
+      });
+    });
+    wrap.querySelectorAll("[data-eng-del]").forEach((btn) => {
+      btn.onclick = () => engineMutated((pool) => pool.splice(+btn.dataset.engDel, 1));
+    });
+    wrap.querySelectorAll("[data-eng-up]").forEach((btn) => {
+      btn.onclick = () => engineMutated((pool) => {
+        const i = +btn.dataset.engUp;
+        if (i > 0 && i < pool.length) [pool[i - 1], pool[i]] = [pool[i], pool[i - 1]];
+      });
+    });
+
     wrap.querySelectorAll("[data-done]").forEach((btn) => {
       btn.onclick = async () => {
         collectProviders();
@@ -1893,7 +1933,8 @@ function renderSettings() {
         if (p && p.kind === "tencent") {
           if (!p.secret_id || !p.secret_key) { toast("请填写 SecretId 与 SecretKey"); return; }
           if (!p.region) { toast("请选择地域"); return; }
-          if (!p.engine) { toast("请选择识别引擎"); return; }
+          // engine is not validated here: it is a multi-select pool (possibly
+          // empty for now) — the 转写设置 page requires ≥1 engine on save
         } else if (p && p.kind === "doubao") {
           if (!p.api_key) { toast("请填写豆包 API Key"); return; }
         } else if (p && !p.base_url) { toast("请填写 Base URL"); return; }
@@ -2144,9 +2185,9 @@ function renderSettings() {
       cur.secret_key = q(".p-secret-key");
       cur.app_id = q(".p-app-id");
       cur.region = q(".p-region");
-      cur.engine = q(".p-engine");
       cur.base_url = "";
       cur.api_key = "";
+      delete cur.engine;    // engines live in global_models[pid] now
     } else if (cur.kind === "doubao") {
       cur.api_key = q(".p-key");
       cur.app_id = q(".p-app-id");
@@ -2233,18 +2274,12 @@ function renderTranscribeSettings() {
           <div class="cfg-card-head"><span class="cfg-card-title">🎙 语音转写</span></div>
           <div class="fbox-stack">
             <div class="fbox">
-              <div class="fbox-label">识别模式</div>
-              <select id="tr-asr-mode" class="fbox-ctl"></select>
-              <div class="fbox-desc">切段直传：本地切片后分片直传，可多选模型按顺序 fallback。整段 URL 识别：整段交厂商拉取识别，无大小上限，识别中途失败会自动降级回切段。两种方式都不预选，需自己指定；未选择时生成课程会报错。</div>
-            </div>
-            <div class="fbox">
-              <div class="fbox-label">公网回调域名</div>
-              <input id="tr-public-url" class="fbox-ctl" placeholder="https://你的主机名.ts.net">
-              <div class="fbox-desc">整段 URL 识别时由云厂商回源拉取录音，必须能从公网访问本服务</div>
-            </div>
-            <div class="fbox">
               <div class="fbox-label">语音转写用哪个 API 提供商</div>
               <select id="tr-prov-asr" class="fbox-ctl"></select>
+            </div>
+            <div class="fbox">
+              <div class="fbox-label">转写模型（可多选，按顺序兜底）</div>
+              <div class="mp-slot" id="tr-mp-asr"></div>
             </div>
             <div class="fbox">
               <div class="fbox-label">转写并发数</div>
@@ -2252,8 +2287,17 @@ function renderTranscribeSettings() {
               <div class="fbox-desc">切段兜底模式的分段转写并发（2-6），整段 URL 模式不适用</div>
             </div>
             <div class="fbox">
-              <div class="fbox-label">转写模型</div>
-              <div class="mp-slot" id="tr-mp-asr"></div>
+              <div class="fbox-label">识别模式</div>
+              <div id="tr-asr-mode" class="asr-mode-radios">
+                <label><input type="radio" name="tr-asr-mode" value="segmented">切段直传（本地切段后分片直传）</label>
+                <label><input type="radio" name="tr-asr-mode" value="filetrans">整段 URL 识别（腾讯云 filetrans / 豆包）<span id="tr-asr-filetrans-note"></span></label>
+              </div>
+              <div class="fbox-desc">切段直传：本地切片后分片直传，可多选模型/引擎按顺序 fallback。整段 URL 识别：整段交厂商拉取识别，无大小上限，识别中途失败会自动降级回切段。两种方式都不预选，需自己指定；未选择时生成课程会报错。腾讯云的引擎在「模型配置」页该 API 下勾选，这里按顺序引用。</div>
+            </div>
+            <div class="fbox">
+              <div class="fbox-label">公网回调域名</div>
+              <input id="tr-public-url" class="fbox-ctl" placeholder="https://你的主机名.ts.net">
+              <div class="fbox-desc">整段 URL 识别时由云厂商回源拉取录音，必须能从公网访问本服务</div>
             </div>
           </div>
           <div class="fbox-foot">
@@ -2270,8 +2314,8 @@ function renderTranscribeSettings() {
               <select id="tr-prov-vision" class="fbox-ctl"></select>
             </div>
             <div class="fbox">
-              <div class="fbox-label">字幕区域</div>
-              <div class="fbox-desc">自动识别：生成课程时按画面像素定位字幕条（字幕偏上、双语两行、无字幕都能适配），无需手动设置。定位失败时回退到画面底部 30%。</div>
+              <div class="fbox-label">OCR 模型（留空则复用翻译与精讲的主模型）</div>
+              <div class="mp-slot" id="tr-mp-vision"></div>
             </div>
             <div class="fbox">
               <div class="fbox-label">OCR 并发数</div>
@@ -2279,8 +2323,8 @@ function renderTranscribeSettings() {
               <div class="fbox-desc">每帧图片识别并发（3-8）</div>
             </div>
             <div class="fbox">
-              <div class="fbox-label">OCR 模型（留空则复用翻译与精讲的主模型）</div>
-              <div class="mp-slot" id="tr-mp-vision"></div>
+              <div class="fbox-label">字幕区域</div>
+              <div class="fbox-desc">自动识别：生成课程时按画面像素定位字幕条（字幕偏上、双语两行、无字幕都能适配），无需手动设置。定位失败时回退到画面底部 30%。</div>
             </div>
           </div>
           <div class="fbox-foot">
@@ -2297,17 +2341,35 @@ function renderTranscribeSettings() {
               <select id="tr-prov-chat" class="fbox-ctl"></select>
             </div>
             <div class="fbox">
+              <div class="fbox-label">翻译与精讲模型（可多选，按顺序兜底）</div>
+              <div class="mp-slot" id="tr-mp-chat"></div>
+            </div>
+            <div class="fbox">
               <div class="fbox-label">翻译并发数</div>
               <input type="number" id="cfg-tr-workers" class="fbox-ctl" min="1" max="8">
               <div class="fbox-desc">翻译批次并发（1-6）</div>
             </div>
-            <div class="fbox">
-              <div class="fbox-label">翻译与精讲模型</div>
-              <div class="mp-slot" id="tr-mp-chat"></div>
-            </div>
           </div>
           <div class="fbox-foot">
             <button class="primary" id="tr-save-chat">保存翻译与精讲</button>
+            <span class="fbox-dirty">未保存的改动</span>
+          </div>
+        </div>
+
+        <div class="cfg-card" data-sec="cache">
+          <div class="cfg-card-head"><span class="cfg-card-title">💾 结果缓存</span></div>
+          <div class="fbox-stack">
+            <div class="fbox">
+              <label class="switch-row">
+                <input type="checkbox" id="cfg-cache-enabled">
+                <span class="switch-ui"></span>
+                <div class="switch-text"><b>启用转写 / OCR 结果缓存</b><small>同一视频、同一配置下重新生成时直接复用上次结果，不再调用付费 API（省时省钱，但改了结果也看不到）</small></div>
+              </label>
+              <div class="fbox-desc">默认关闭：每次生成都重新识别。打开后 ASR / OCR 结果按「视频内容 + 提供商 + 模型 + 参数」缓存，参数或视频变了会自动失效重新调用。</div>
+            </div>
+          </div>
+          <div class="fbox-foot">
+            <button class="primary" id="tr-save-cache">保存缓存设置</button>
             <span class="fbox-dirty">未保存的改动</span>
           </div>
         </div>
@@ -2340,7 +2402,7 @@ function renderTranscribeSettings() {
       // no fallback: an unselected mode must stay empty so validateAsrSection
       // can refuse it, instead of silently writing "segmented" on the user's
       // behalf and then reading it back as if they had chosen it
-      asr_mode: document.getElementById("tr-asr-mode").value,
+      asr_mode: document.querySelector('input[name="tr-asr-mode"]:checked')?.value || "",
       public_base_url: document.getElementById("tr-public-url").value.trim(),
       asr_workers: numOf("cfg-asr-workers", 4),
     };
@@ -2353,6 +2415,9 @@ function renderTranscribeSettings() {
   }
   function chatSectionBody() {
     return { ...roleBody("chat"), translate_workers: numOf("cfg-tr-workers", 3) };
+  }
+  function cacheSectionBody() {
+    return { cache_enabled: !!document.getElementById("cfg-cache-enabled")?.checked };
   }
 
   function validateAsrSection() {
@@ -2389,6 +2454,7 @@ function renderTranscribeSettings() {
     asr:    { btn: "tr-save-asr",    ok: "语音转写设置已保存",      validate: validateAsrSection,    body: asrSectionBody },
     vision: { btn: "tr-save-vision", ok: "画面字幕 OCR 设置已保存", validate: validateVisionSection, body: visionSectionBody },
     chat:   { btn: "tr-save-chat",   ok: "翻译与精讲设置已保存",    validate: validateChatSection,   body: chatSectionBody },
+    cache:  { btn: "tr-save-cache",  ok: "缓存设置已保存",          validate: () => true,            body: cacheSectionBody },
   };
 
   async function saveSection(sec) {
@@ -2418,7 +2484,7 @@ function renderTranscribeSettings() {
     if (booting) return;
     cardOf(sec)?.querySelector(".fbox-foot")?.classList.add("dirty");
   }
-  ["asr", "vision", "chat"].forEach((sec) => {
+  ["asr", "vision", "chat", "cache"].forEach((sec) => {
     const card = cardOf(sec);
     if (!card) return;
     const onEdit = () => markDirty(sec);
@@ -2434,13 +2500,16 @@ function renderTranscribeSettings() {
     return (cfgCache?.model_health || {})[`${pid || ""}||${model || ""}`] || null;
   }
 
-  // Providers whose ASR path ignores the model name completely (see
-  // pipeline/transcribe.py::_provider(): kind="tencent" -> TC3 录音文件识别,
-  // kind="doubao" -> Volcano async task — both read credentials only). They
-  // expose no model list, so asking for a model there is an unresolvable dead
-  // end: the picker is dropped and Save skips the "at least one model" check.
+  /**
+   * Provider kinds whose ASR path ignores the model/engine name completely
+   * (see pipeline/transcribe.py::_provider(): kind="doubao" -> Volcano async
+   * task reads credentials only). Tencent used to be here too, but its
+   * engines are now a multi-select pool in global_models — the picker below
+   * references them exactly like any model list. Doubao exposes no model
+   * list, so asking for a model there is an unresolvable dead end: the
+   * picker is dropped and Save skips the "at least one model" check.
+   */
   const MODEL_FREE_ASR_KINDS = {
-    tencent: "腾讯云录音文件识别无需选择模型 —— 识别引擎（engine）与 SecretId / SecretKey 在该 API 的「模型配置」页里填写，整段 / 切段识别都会直接用它们。",
     doubao: "火山豆包录音文件识别无需选择模型 —— 识别能力由该 API 的 API Key / AppID 决定，在「模型配置」页里填写即可。",
   };
 
@@ -2519,25 +2588,34 @@ function renderTranscribeSettings() {
     return { kindOk: FILETRANS_KINDS.has(kind), urlOk: Boolean(url) };
   }
 
-  /** Grey out / annotate the 识别模式 option that the current setup cannot do. */
+  /**
+   * Grey out / annotate the 识别模式 option that the current setup cannot do.
+   *
+   * Rendered as two radios with NO preselection (a select needs a placeholder
+   * or a default — radios can simply sit unchecked), so nothing is picked on
+   * the user's behalf and an empty save is refused with a named error.
+   */
   function applyAsrModeOptions() {
-    const sel = document.getElementById("tr-asr-mode");
-    if (!sel) return;
+    const wrapEl = document.getElementById("tr-asr-mode");
+    if (!wrapEl) return;
     const av = filetransAvailability();
     // keep whatever the user picked in this page, else the stored value.
     // No default: this page must never pre-pick a mode for the user.
-    const want = sel.value || cfgCache?.asr_mode || "";
-    const note = av.kindOk
-      ? (av.urlOk ? "" : "（需先填公网回调域名）")
-      : "（仅腾讯云/豆包支持）";
-    sel.innerHTML =
-      `<option value="">请选择…</option>` +
-      `<option value="segmented">切段直传（本地切段后分片直传）</option>` +
-      `<option value="filetrans"${av.kindOk ? "" : " disabled"}>` +
-      `整段 URL 识别（腾讯云 filetrans / 豆包，需公网回调域名）${note}</option>`;
-    // an option we just disabled must not stay selected, and an empty value
-    // stays empty so the save is refused instead of guessed
-    sel.value = (want === "filetrans" && !av.kindOk) ? "" : want;
+    const checked = wrapEl.querySelector('input[name="tr-asr-mode"]:checked');
+    const want = (checked && checked.value) || cfgCache?.asr_mode || "";
+    const fileRadio = wrapEl.querySelector('input[name="tr-asr-mode"][value="filetrans"]');
+    if (fileRadio) fileRadio.disabled = !av.kindOk;
+    const noteEl = document.getElementById("tr-asr-filetrans-note");
+    if (noteEl) {
+      noteEl.textContent = av.kindOk
+        ? (av.urlOk ? "" : "（需先填公网回调域名）")
+        : "（仅腾讯云/豆包支持）";
+    }
+    // an option we just disabled must not stay checked, and no checked radio
+    // stays unchecked so the save is refused instead of guessed
+    wrapEl.querySelectorAll('input[name="tr-asr-mode"]').forEach((r) => {
+      r.checked = r.value === want && !(want === "filetrans" && !av.kindOk);
+    });
   }
 
   /** Redraw a role picker (and anything that quotes it). */
@@ -2577,7 +2655,7 @@ function renderTranscribeSettings() {
     if (!slot) return;
     const pid = document.getElementById(`tr-prov-${role}`)?.value || "";
     const chosen = rolePicked[role];
-    // tencent / doubao: no model to choose — explain what is actually used
+    // doubao: no model to choose — explain what is actually used
     // instead of rendering an empty picker the user can never satisfy
     if (isModelFreeRole(role)) {
       slot.innerHTML = `<div class="mp-empty">${esc(MODEL_FREE_ASR_KINDS[providerKind(pid)])}</div>`;
@@ -2617,7 +2695,9 @@ function renderTranscribeSettings() {
         : `<div class="mp-hint" id="tr-vision-fallback">未选择任何模型，OCR 将被跳过（不提取画面字幕，只保留语音字幕）。</div>`)
       : "";
     const recommendHint = role === "asr"
-      ? `<div class="mp-hint" style="margin-top:8px">💡 推荐 <b>qwen-audio-3.0-asr-flash</b>：走原生识别接口，返回<b>逐词精确时间戳</b>，字幕对得准。<b>qwen3.x-omni-flash</b> 也能转写，但没有时间戳（字幕只能估算）。</div>`
+      ? (OPENAI_LIKE_KINDS.includes(providerKind(pid))
+        ? `<div class="mp-hint" style="margin-top:8px">💡 推荐 <b>qwen-audio-3.0-asr-flash</b>：走原生识别接口，返回<b>逐词精确时间戳</b>，字幕对得准。<b>qwen3.x-omni-flash</b> 也能转写，但没有时间戳（字幕只能估算）。</div>`
+        : `<div class="mp-hint" style="margin-top:8px">💡 列表来自「模型配置」页该 API 勾选的识别引擎；第一个是主引擎，转写失败自动按顺序换下一个。</div>`)
       : "";
     slot.innerHTML = `
       <div class="mp-list">${rows}</div>
@@ -2776,6 +2856,7 @@ function renderTranscribeSettings() {
     document.getElementById("cfg-asr-workers").value = cfgCache.asr_workers || 4;
     document.getElementById("cfg-tr-workers").value = cfgCache.translate_workers || 3;
     document.getElementById("tr-public-url").value = cfgCache.public_base_url || "";
+    document.getElementById("cfg-cache-enabled").checked = !!cfgCache.cache_enabled;
     const urlInput = document.getElementById("tr-public-url");
     // the domain decides whether filetrans is usable at all — re-evaluate live
     if (urlInput) urlInput.oninput = () => applyAsrModeOptions();
@@ -2793,6 +2874,7 @@ function renderTranscribeSettings() {
   document.getElementById("tr-save-asr").onclick = () => saveSection("asr");
   document.getElementById("tr-save-vision").onclick = () => saveSection("vision");
   document.getElementById("tr-save-chat").onclick = () => saveSection("chat");
+  document.getElementById("tr-save-cache").onclick = () => saveSection("cache");
 
   init();
 }

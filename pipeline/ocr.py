@@ -15,6 +15,7 @@ import math
 import re
 import shutil
 import subprocess
+import threading
 import time as _time_module
 from pathlib import Path
 from typing import Any, Callable
@@ -289,6 +290,7 @@ def detect_caption_changes(
     progress_cb: Callable[[float, str], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     band: tuple[float, float] | None = None,
+    duration: float = 0.0,
 ) -> list[float]:
     """Detect caption-band scene changes with ONE ffmpeg pass.
 
@@ -300,30 +302,82 @@ def detect_caption_changes(
     ``band`` is the auto-detected strip; without it the safe bottom strip is
     used, which still works when a video's captions happen to sit low.
 
+    The pass DECODES THE WHOLE VIDEO and used to run in complete silence —
+    the run log froze at 73% for minutes and looked hung. ffmpeg's
+    ``-progress`` stream is read live here, so the decoded media clock feeds
+    a heartbeat tick every ~2 s.
+
     Returns change times in seconds (sorted). Any failure (no ffmpeg, broken
     stream, user cancel) yields [] and the caller falls back to the legacy
     sampler — scene detection is an optimization, never a hard dependency.
     """
     vf = (f"{_band_filter(band, tight=True)},scale=320:-2,"
           f"select='gt(scene,{max(0.01, min(threshold, 0.9)):.2f})',showinfo")
+    cmd = ["ffmpeg", "-i", str(media_path), "-vf", vf,
+           "-f", "null", "-nostats", "-progress", "pipe:1", "-"]
     try:
-        r = subprocess.run(
-            ["ffmpeg", "-i", str(media_path), "-vf", vf, "-f", "null", "-"],
-            capture_output=True, timeout=1800,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError:
         return []
-    if r.returncode != 0:
+    # showinfo reports to stderr while -progress writes stdout; drain stderr
+    # on a helper thread so the stdout heartbeat loop never blocks on a full
+    # pipe buffer.
+    assert proc.stdout is not None and proc.stderr is not None
+    err_chunks: list[bytes] = []
+    t_err = threading.Thread(
+        target=lambda: err_chunks.append(proc.stderr.read()), daemon=True)
+    t_err.start()
+
+    started = _time_module.monotonic()
+    last_tick = 0.0
+    if progress_cb:
+        progress_cb(0.04, "扫描字幕切换点…（逐帧解码画面，长视频需要几分钟）")
+    try:
+        for raw in proc.stdout:
+            line = raw.decode(errors="replace").strip()
+            # out_time_ms / out_time_us both carry MICROseconds (ffmpeg's
+            # naming is misleading) — they are the decoded media clock
+            if not (line.startswith("out_time_ms=") or line.startswith("out_time_us=")):
+                continue
+            try:
+                t = float(line.split("=", 1)[1]) / 1e6
+            except ValueError:
+                continue
+            if duration > 0 and t >= 0 and progress_cb is not None:
+                now = _time_module.monotonic()
+                if now - last_tick >= 2.0:
+                    last_tick = now
+                    frac = max(0.0, min(1.0, t / duration))
+                    progress_cb(0.04 + 0.26 * frac,
+                                f"扫描字幕切换点… {int(frac * 100)}%")
+            if should_cancel and should_cancel():
+                proc.kill()
+                raise PipelineCancelled
+            if _time_module.monotonic() - started > 1800:
+                proc.kill()
+                break
+        t_err.join(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001 — best-effort pipe cleanup
+                pass
+    if proc.returncode != 0:
         return []
-    if should_cancel and should_cancel():
-        raise PipelineCancelled
-    # showinfo prints one line per selected frame: "... pts_time:12.345 ..."
     times: list[float] = []
-    for m in re.finditer(r"pts_time:(\d+(?:\.\d+)?)", r.stderr.decode(errors="replace")):
+    blob = err_chunks[0].decode(errors="replace") if err_chunks else ""
+    for m in re.finditer(r"pts_time:(\d+(?:\.\d+)?)", blob):
         t = float(m.group(1))
         if t >= 0:
             times.append(t)
-    return sorted(set(times))
+    times = sorted(set(times))
+    if progress_cb:
+        progress_cb(0.30, (f"字幕扫描完成：{len(times)} 个切换点" if times
+                           else "字幕扫描未发现切换点，回退按句采样"))
+    return times
 
 
 def _fallback_sample_times(duration: float, interval: float,
@@ -511,21 +565,28 @@ def extract_frames(media_path: Path, workdir: Path,
         return i if (r.returncode == 0 and out.exists()) else -1
 
     ok = 0
+    grab_started = _time_module.monotonic()
     with _futures.ThreadPoolExecutor(max_workers=4) as pool:
         futs = [pool.submit(_grab, i) for i in range(expected)]
         for n_done, fut in enumerate(_futures.as_completed(futs), 1):
             if fut.result() >= 0:
                 ok += 1
             if progress_cb:
-                progress_cb(0.01 + 0.26 * n_done / expected,
-                            f"抽帧中… 已提取 {ok}/{expected} 帧")
+                # 0.30 -> 0.57: scene scan ends at 0.30, so the bar moves
+                # forward monotonically instead of jumping back to ~0.01.
+                # The step gate in server.runlog_progress keeps this to a
+                # handful of lines; the elapsed wait makes each surviving
+                # line tell the whole story.
+                waited = int(_time_module.monotonic() - grab_started)
+                progress_cb(0.30 + 0.27 * n_done / expected,
+                            f"抽帧中… 已提取 {ok}/{expected} 帧 · 已等待 {waited}s")
             # a cancel here must stop the ~760 queued seeks, not just the OCR step
             if should_cancel and should_cancel():
                 for f in futs:
                     f.cancel()
                 raise PipelineCancelled
     if progress_cb:
-        progress_cb(0.3, f"抽取 {ok} 帧")
+        progress_cb(0.57, f"抽取 {ok} 帧")
     if expected and ok == 0:
         raise RuntimeError("抽帧失败（所有采样点均未产出帧）")
     # filename carries the sample index → plan_sample_times[i] is its true
@@ -804,7 +865,7 @@ def _extract_ocr_subtitles_inner(
     # "auto" is a sufficient key — no need to pay for detection before the
     # lookup.
     cache_key = None
-    if cfg.get("cache_enabled", True):
+    if cfg.get("cache_enabled"):
         try:
             from pipeline import cache as cache_mod
             cache_key = cache_mod.make_key(media_path, {
@@ -841,7 +902,8 @@ def _extract_ocr_subtitles_inner(
     try:
         change_times = detect_caption_changes(
             media_path, course_dir, threshold=scene_threshold, band=band,
-            progress_cb=progress_cb, should_cancel=should_cancel)
+            progress_cb=progress_cb, should_cancel=should_cancel,
+            duration=duration or 0.0)
     except PipelineCancelled:
         raise
     except Exception:  # noqa: BLE001 — scene detection is best-effort
@@ -915,7 +977,8 @@ def _extract_ocr_subtitles_inner(
             results.append((t, text))
             done_count += 1
             if progress_cb and done_count % 5 == 0:
-                progress_cb(0.3 + 0.6 * done_count / len(entries),
+                # 0.57 -> 0.90: continues straight after frame extraction
+                progress_cb(0.57 + 0.33 * done_count / len(entries),
                             f"OCR 识别 {done_count}/{len(entries)} 帧…")
     if progress_cb and entries:
         progress_cb(0.9, f"OCR 完成 {len(entries)} 帧")

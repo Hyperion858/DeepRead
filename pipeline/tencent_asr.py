@@ -166,7 +166,9 @@ def _poll_task(
         status = data.get("Status")
         if status == 2:
             segments = _parse_result(data)
-            audio = float(data.get("AudioDuration") or 0) / 1000.0
+            # AudioDuration is already seconds (Float) per Tencent's docs —
+            # do NOT divide by 1000 (EndMs/StartMs are the ms fields).
+            audio = float(data.get("AudioDuration") or 0)
             msg = f"识别完成 · 音频 {audio:.1f}s · {len(segments)} 句（TaskId={task_id}）"
             if progress_cb:
                 progress_cb(0.9, msg)
@@ -191,25 +193,63 @@ def _poll_task(
                         f" · 已等待 {elapsed:.0f}s（TaskId={task_id}）")
 
 
+def _word_spans(item: dict[str, Any]) -> list[list[float]]:
+    """Word-level speech intervals (seconds) from one SentenceDetail.
+
+    ResTextFormat=3 (and 1/2) return a ``Words`` array with per-word
+    ``OffsetStartMs`` / ``OffsetEndMs``. Verified against a live response:
+    those offsets are RELATIVE TO THE SENTENCE (seg 11560..13640 ms carries
+    words 0..2080 ms — exactly the sentence width), so they must be rebased
+    onto StartMs here. Downstream (fusion tighten / rescue / hole-fill trim,
+    shift_to_wall) treats ``speech`` as file-relative media time, same basis
+    as ``start`` / ``end``; raw sentence-relative values would smear every
+    sentence after the first back onto the head of the timeline and let its
+    "words" erase the captions living there.
+
+    These are the recogniser's own finest audio evidence: a sentence whose
+    span (StartMs..EndMs) is much wider than its words actually spoke leaves
+    the rest as silence or speech the engine failed to transcribe — both are
+    holes the caption channel may fill.
+    """
+    base = float(item.get("StartMs", 0) or 0)
+    spans: list[list[float]] = []
+    for w in item.get("Words") or []:
+        try:
+            ws = (base + float(w.get("OffsetStartMs", 0) or 0)) / 1000.0
+            we = (base + float(w.get("OffsetEndMs", 0) or 0)) / 1000.0
+        except (TypeError, ValueError):
+            continue
+        if we > ws:
+            spans.append([round(ws, 3), round(we, 3)])
+    return spans
+
+
 def _parse_result(data: dict[str, Any]) -> list[dict[str, Any]]:
     """Turn a settled DescribeTaskStatus payload into FILE-RELATIVE segments.
 
     Times stay file-relative (offset invariant): the caller converts to wall
     clock via shift_to_wall — the only relative->absolute conversion point.
+    Each segment carries ``speech`` — its word-level intervals — when the
+    engine returned them; downstream fusion trims against these instead of
+    the (sometimes much wider) sentence span.
     """
     segments: list[dict[str, Any]] = []
     for item in data.get("ResultDetail") or []:
         text = (item.get("FinalSentence") or "").strip()
         if not text:
             continue
-        segments.append({
+        seg = {
             "start": float(item.get("StartMs", 0)) / 1000.0,
             "end": float(item.get("EndMs", 0)) / 1000.0,
             "text": text,
             "lang": "",
             "source": "asr",
             "speaker": item.get("SpeakerId"),
-        })
+        }
+        spans = _word_spans(item)
+        if spans:
+            seg["speech"] = spans
+        segments.append(seg)
     return segments
 
 

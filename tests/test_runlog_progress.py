@@ -29,6 +29,8 @@ def log_api(app_api, tmp_path, monkeypatch):
     _, server = app_api
     monkeypatch.setattr(server, "COURSES_DIR", tmp_path / "courses")
     server._RUNLOG_TICK_AT.clear()
+    server._RUNLOG_TICK_PENDING.clear()
+    server._RUNLOG_TICK_LAST.clear()
     return server
 
 
@@ -93,6 +95,65 @@ def test_milestone_after_ticks_inherits_the_current_percentage(log_api):
     assert len(rows) == 2, rows
     assert rows[-1]["message"] == "已提交腾讯云整段识别任务（TaskId=99）"
     assert rows[-1]["progress"] == rows[0]["progress"]
+
+
+def test_suppressed_tick_is_flushed_when_the_gate_reopens(log_api):
+    """A time-gated tick is not dropped: it flushes before the next tick
+    that passes both gates, so the log never lags behind the live panel."""
+    cb = log_api._progress_pair(CID, "ocr", 0.72, 0.18)
+    cb(0.02, "定位字幕区域…已采样 11/12 帧")          # passes the gates -> logged
+    cb(0.20, "字幕区域已定位：裁切画面 66% 以下")      # passes step, hits the 1.5s gap -> pending
+    assert len(_runlog(log_api)) == 1
+
+    log_api._RUNLOG_TICK_AT.clear()                   # simulate the gate reopening
+    cb(0.40, "扫描字幕切换点… 10%")
+    rows = _runlog(log_api)
+    assert [r["message"] for r in rows] == [
+        "定位字幕区域…已采样 11/12 帧",
+        "字幕区域已定位：裁切画面 66% 以下",
+        "扫描字幕切换点… 10%",
+    ]
+
+
+def test_stale_pending_tick_is_discarded_not_flushed(log_api):
+    """A pending tick older than 2x the gap never leaks into a later run."""
+    import time as _time
+    cb = log_api._progress_pair(CID, "ocr", 0.72, 0.18)
+    cb(0.02, "第一帧")
+    cb(0.20, "第二帧")                                # pending
+    # age the pending entry past the freshness window
+    cid_pending = log_api._RUNLOG_TICK_PENDING[CID]
+    log_api._RUNLOG_TICK_PENDING[CID] = (
+        _time.time() - 3600, cid_pending[1])
+    log_api._RUNLOG_TICK_AT.clear()
+    cb(0.40, "新的一帧")
+    rows = _runlog(log_api)
+    assert [r["message"] for r in rows] == ["第一帧", "新的一帧"]
+
+
+def test_noise_ticks_advance_too_little_for_the_log(log_api):
+    """抽帧 emits one tick per frame (~0.002 overall each): only the first
+    reaches the log, the rest are noise — but the panel keeps every one."""
+    cb = log_api._progress_pair(CID, "ocr", 0.72, 0.18)
+    for i in range(1, 7):
+        cb(0.30 + 0.27 * i / 26.0, f"抽帧中… 已提取 {i}/26 帧")
+
+    rows = _runlog(log_api)
+    assert [r["message"] for r in rows] == ["抽帧中… 已提取 1/26 帧"], rows
+    assert _status(log_api)["detail"] == "抽帧中… 已提取 6/26 帧"
+
+
+def test_stage_change_resets_the_step_gate(log_api):
+    """A new stage starts a fresh log chapter even if the bar barely moved."""
+    a = log_api._progress_pair(CID, "transcribing", 0.15, 0.55)
+    b = log_api._progress_pair(CID, "ocr", 0.14, 0.55)   # same pct on purpose
+    a(0.5, "转写完成")
+    log_api._RUNLOG_TICK_AT.clear()                      # reopen the 1.5s gate
+    b(0.5, "定位字幕区域…")
+
+    rows = _runlog(log_api)
+    assert [r["stage"] for r in rows] == ["transcribing", "ocr"], rows
+    assert abs(rows[1]["progress"] - rows[0]["progress"]) < 0.02
 
 
 def test_fmt_dur_reads_like_a_human(log_api):
