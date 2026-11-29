@@ -141,6 +141,57 @@ def test_tencent_region_has_no_default():
                           engine="16k_zh-PY", poll_interval=0.0)
 
 
+def test_tencent_url_reports_task_progress(monkeypatch):
+    """TaskId / phase / audio duration / sentence count reach the UI.
+
+    Tencent exposes no percentage, so the poll loop reports the phase it can
+    vouch for plus the elapsed wait — and drops none of the fields it gets.
+    """
+    rounds = [{"Data": {"Status": 0, "TaskId": 99}},
+              {"Data": {"Status": 2, "AudioDuration": 12500, "ResultDetail": [
+                  {"StartMs": 0, "EndMs": 1200, "FinalSentence": "你好"},
+                  {"StartMs": 1300, "EndMs": 2400, "FinalSentence": ""},
+                  {"StartMs": 2500, "EndMs": 3600, "FinalSentence": "世界"}]}}]
+
+    def fake_call(secret_id, secret_key, action, payload, region, timeout=60.0):
+        if action == "CreateRecTask":
+            return {"Data": {"TaskId": 99}, "RequestId": "req-abc"}
+        return rounds.pop(0)
+
+    monkeypatch.setattr(tc, "_call", fake_call)
+    progress: list[str] = []
+    notes: list[str] = []
+    segs = tc.transcribe_url(
+        "https://x/a.mp3", secret_id="a", secret_key="b",
+        region="ap-guangzhou", engine="16k_zh-PY", poll_interval=0.0,
+        progress_cb=lambda p, m: progress.append(m), note_cb=notes.append)
+
+    assert len(segs) == 2                                   # empty sentence dropped
+    assert any("TaskId=99" in n and "RequestId=req-abc" in n for n in notes), notes
+    assert any("排队中" in m and "TaskId=99" in m for m in progress), progress
+    done = [m for m in progress if "识别完成" in m]
+    assert done and "12.5s" in done[0] and "2 句" in done[0], progress
+    assert any("识别完成" in n for n in notes), notes
+
+
+def test_tencent_failure_reports_error_detail(monkeypatch):
+    """A failed task surfaces ErrorMsg instead of a bare 'unknown reason'."""
+    import pytest
+
+    def fake_call(secret_id, secret_key, action, payload, region, timeout=60.0):
+        if action == "CreateRecTask":
+            return {"Data": {"TaskId": 7}}
+        return {"Data": {"Status": 3, "ErrorMsg": "FailedOperation.UserHasNoAmount"}}
+
+    monkeypatch.setattr(tc, "_call", fake_call)
+    notes: list[str] = []
+    with pytest.raises(RuntimeError, match="UserHasNoAmount"):
+        tc.transcribe_url("https://x/a.mp3", secret_id="a", secret_key="b",
+                          region="ap-guangzhou", engine="16k_zh-PY",
+                          poll_interval=0.0, note_cb=notes.append)
+    assert any("UserHasNoAmount" in n for n in notes), notes
+
+
 def test_generate_guard_reports_missing_engine_and_region(app_api):
     """The pre-flight guard names the missing setting instead of falling back."""
     import pytest

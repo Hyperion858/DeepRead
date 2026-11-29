@@ -1122,6 +1122,7 @@ def _transcribe_whole_file(
     audio_url: str,
     progress_cb: Callable[[float, str], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
+    note_cb: Callable[[str], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Whole-recording recognition via a public URL (filetrans).
 
@@ -1138,7 +1139,15 @@ def _transcribe_whole_file(
     duration = probe_duration(media_path)
     mode = prov["mode"]
     if progress_cb:
-        progress_cb(0.05, "提交整段识别任务…")
+        # name the engine + region up front: when a run sits at 15% for two
+        # minutes, "which engine is it even using" is the first question asked
+        if mode == "tencent":
+            label = f"腾讯云 · {prov.get('engine') or '?'} · {prov.get('region') or '?'}"
+        elif mode == "doubao":
+            label = "豆包 · 整段 URL"
+        else:
+            label = mode
+        progress_cb(0.05, f"提交整段识别任务…（{label}）")
 
     def _call() -> list[dict[str, Any]]:
         if mode == "tencent":
@@ -1149,6 +1158,8 @@ def _transcribe_whole_file(
                 secret_key=prov.get("secret_key", ""),
                 region=prov.get("region", ""),
                 engine=prov.get("engine", ""),
+                progress_cb=progress_cb,
+                note_cb=note_cb,
             )
         if mode == "doubao":
             from pipeline import doubao_asr
@@ -1204,6 +1215,7 @@ def transcribe(
     should_cancel: Callable[[], bool] | None = None,
     workers: int = 4,
     audio_url: str = "",
+    note_cb: Callable[[str], None] | None = None,
 ) -> list[dict[str, Any]]:
     prov = _provider(cfg)
     base_url = prov["base_url"]
@@ -1251,7 +1263,8 @@ def transcribe(
         else:
             try:
                 segs = _transcribe_whole_file(
-                    prov, model, media_path, audio_url, progress_cb, should_cancel)
+                    prov, model, media_path, audio_url, progress_cb, should_cancel,
+                    note_cb=note_cb)
                 whole_dur = probe_duration(media_path)
                 final = _finalize_segments(segs, whole_dur, progress_cb)
                 _cache_store_asr(cfg, cache_key, final, whole_dur, base_url, model)

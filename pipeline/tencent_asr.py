@@ -21,7 +21,7 @@ import json
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -31,6 +31,15 @@ VERSION = "2019-06-14"
 
 # 5MB upstream cap applies to the base64 payload; stay a little under.
 MAX_DATA_BYTES = 3_600_000
+
+# How often the poll loop re-reports an unchanged status. Tencent exposes no
+# percentage, so the only honest signal is the phase it returns (排队中/识别中)
+# plus the elapsed wait; re-emitting the same phase every 10s keeps the panel
+# alive without flooding the log.
+PROGRESS_ROUND_SECONDS = 10.0
+
+ProgressCb = Callable[[float, str], None]
+
 
 def _required(value: str, field: str) -> str:
     """Return a stripped config value, or fail loudly.
@@ -131,13 +140,23 @@ def _poll_task(
     region: str,
     poll_interval: float,
     poll_timeout: float,
+    progress_cb: ProgressCb | None = None,
+    note_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Poll DescribeTaskStatus until the task settles.
 
     Status codes: 0=waiting, 1=doing, 2=success, 3=failed.
     Returns the ``Data`` object of the successful DescribeTaskStatus response.
+
+    ``progress_cb(frac, msg)`` drives the live panel; ``note_cb(msg)`` marks a
+    milestone worth a permanent log line (completion / failure). Everything the
+    API actually returns — TaskId, phase, audio duration, sentence count,
+    ErrorMsg — is surfaced instead of being dropped.
     """
     deadline = time.time() + poll_timeout
+    started = time.time()
+    last_status = None
+    last_emit = 0.0
     while True:
         if time.time() > deadline:
             raise RuntimeError(f"腾讯云识别超时（>{poll_timeout:.0f}s），TaskId={task_id}")
@@ -146,9 +165,30 @@ def _poll_task(
         data = st.get("Data") or {}
         status = data.get("Status")
         if status == 2:
+            segments = _parse_result(data)
+            audio = float(data.get("AudioDuration") or 0) / 1000.0
+            msg = f"识别完成 · 音频 {audio:.1f}s · {len(segments)} 句（TaskId={task_id}）"
+            if progress_cb:
+                progress_cb(0.9, msg)
+            if note_cb:
+                note_cb(msg)
             return data
         if status == 3:
-            raise RuntimeError(f"腾讯云识别失败: {data.get('ErrorMsg') or '未知原因'}（TaskId={task_id}）")
+            msg = f"腾讯云识别失败: {data.get('ErrorMsg') or '未知原因'}（TaskId={task_id}）"
+            if note_cb:
+                note_cb(msg)
+            raise RuntimeError(msg)
+        if status not in (0, 1):
+            continue                      # unknown/absent status: keep waiting
+        elapsed = time.time() - started
+        if progress_cb and (status != last_status
+                            or elapsed - last_emit >= PROGRESS_ROUND_SECONDS):
+            last_status, last_emit = status, elapsed
+            # 0.2 while queued, 0.6 while recognising — coarse phase markers, not
+            # a fabricated percentage (the API gives us nothing finer).
+            progress_cb(0.2 if status == 0 else 0.6,
+                        f"腾讯云{'排队中' if status == 0 else '识别中'}"
+                        f" · 已等待 {elapsed:.0f}s（TaskId={task_id}）")
 
 
 def _parse_result(data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -178,12 +218,35 @@ def _submit_task(
     secret_key: str,
     create_payload: dict[str, Any],
     region: str,
-) -> Any:
-    """CreateRecTask and return the TaskId (raises on missing TaskId)."""
+) -> tuple[Any, str]:
+    """CreateRecTask and return ``(TaskId, RequestId)``.
+
+    RequestId is kept because it is the only handle Tencent support can look a
+    failed task up by — dropping it made every ticket start from scratch.
+    """
     resp = _call(secret_id, secret_key, "CreateRecTask", create_payload, region, timeout=120)
     task_id = (resp.get("Data") or {}).get("TaskId")
     if not task_id:
         raise RuntimeError(f"腾讯云未返回 TaskId: {json.dumps(resp)[:200]}")
+    return task_id, str(resp.get("RequestId") or "")
+
+
+def _submit(
+    secret_id: str,
+    secret_key: str,
+    create_payload: dict[str, Any],
+    region: str,
+    progress_cb: ProgressCb | None,
+    note_cb: Callable[[str], None] | None,
+    label: str,
+) -> Any:
+    """Submit + announce the task id, then return it for polling."""
+    task_id, request_id = _submit_task(secret_id, secret_key, create_payload, region)
+    if note_cb:
+        ident = f"TaskId={task_id}"
+        if request_id:
+            ident += f" · RequestId={request_id}"
+        note_cb(f"已提交{label}，腾讯侧排队中（{ident}）")
     return task_id
 
 
@@ -195,6 +258,8 @@ def transcribe_native(
     engine: str = "",
     poll_interval: float = 2.0,
     poll_timeout: float = 300.0,
+    progress_cb: ProgressCb | None = None,
+    note_cb: Callable[[str], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Transcribe one audio file via inline base64 (SourceType=1).
 
@@ -217,8 +282,10 @@ def transcribe_native(
         "Data": data_b64,
         "DataLen": len(raw),
     }
-    task_id = _submit_task(secret_id, secret_key, create_payload, region)
-    data = _poll_task(secret_id, secret_key, task_id, region, poll_interval, poll_timeout)
+    task_id = _submit(secret_id, secret_key, create_payload, region,
+                      progress_cb, note_cb, "腾讯云识别任务")
+    data = _poll_task(secret_id, secret_key, task_id, region, poll_interval, poll_timeout,
+                      progress_cb=progress_cb, note_cb=note_cb)
     return _parse_result(data)
 
 
@@ -230,6 +297,8 @@ def transcribe_url(
     engine: str = "",
     poll_interval: float = 2.0,
     poll_timeout: float = 3600.0,
+    progress_cb: ProgressCb | None = None,
+    note_cb: Callable[[str], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Transcribe a whole recording from a public URL (SourceType=0).
 
@@ -249,8 +318,10 @@ def transcribe_url(
         "SourceType": 0,          # pull from Url — no size cap
         "Url": audio_url,
     }
-    task_id = _submit_task(secret_id, secret_key, create_payload, region)
-    data = _poll_task(secret_id, secret_key, task_id, region, poll_interval, poll_timeout)
+    task_id = _submit(secret_id, secret_key, create_payload, region,
+                      progress_cb, note_cb, "腾讯云整段识别任务")
+    data = _poll_task(secret_id, secret_key, task_id, region, poll_interval, poll_timeout,
+                      progress_cb=progress_cb, note_cb=note_cb)
     return _parse_result(data)
 
 

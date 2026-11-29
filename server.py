@@ -918,12 +918,29 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
                               course_id=cid, level="warn")
             if "asr" in channels:
                 step += 1
-                set_stage(cid, "transcribing", "调用转写 API 中…", 0.15)
+                # name what is about to run: "which engine/region is this using"
+                # is the first question when the stage sits here for minutes
+                _ap = get_provider_cfg(cfg, "asr")
+                _kind = _ap.get("kind") or "openai"
+                if _kind == "tencent":
+                    _asr_label = (f"腾讯云 · {_ap.get('engine') or '?'}"
+                                  f" · {_ap.get('region') or '?'}")
+                elif _kind == "doubao":
+                    _asr_label = "豆包"
+                else:
+                    _asr_label = (cfg.get("asr_model") or "").strip() or "未指定模型"
+                set_stage(cid, "transcribing", f"调用转写 API 中…（{_asr_label}）", 0.15)
                 asr_segments = transcribe(
                     media_path,
                     cfg=cfg,
                     workdir=cdir,
                     progress_cb=lambda p, msg: set_stage(cid, "transcribing", msg, 0.15 + 0.55 * p, runlog=False),
+                    # milestones (task id, completion, failure) get a permanent
+                    # log line; the every-10s phase ticks stay panel-only
+                    note_cb=lambda msg: append_runlog(cid, {
+                        "stage": "transcribing", "level": "info",
+                        "message": msg, "detail": msg,
+                    }),
                     should_cancel=lambda: bool(job and job.cancelled),
                     workers=max(1, int(cfg.get("asr_workers") or 4)),
                     audio_url=audio_url,
