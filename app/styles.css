@@ -275,10 +275,12 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
 
 /* transcribe settings: one boxed field per config option */
 .fbox-stack {
-  display: grid; gap: 10px; align-items: start;
-  /* a box is never wider than the 420px control cap, so box and control stay aligned */
-  grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 420px));
-  justify-content: start;
+  display: grid; gap: 10px;
+  /* auto-fill keeps a track between 300px and ~380px whatever the card width,
+     so the row fills the card while the control still spans its whole box
+     (a fixed 420px max left a dead gutter on the right of wide cards).
+     The default align-items:stretch gives every box in a row one height. */
+  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
 }
 .fbox {
   background: var(--bg); border: 1px solid var(--line);
