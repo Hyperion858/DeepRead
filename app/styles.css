@@ -273,26 +273,23 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
 }
 .stab > .cfg-card { margin-bottom: 0; }
 
-/* transcribe settings: one boxed field per config option */
-.fbox-stack {
-  display: grid; gap: 10px;
-  /* auto-fill keeps a track between 300px and ~380px whatever the card width,
-     so the row fills the card while the control still spans its whole box
-     (a fixed 420px max left a dead gutter on the right of wide cards).
-     The default align-items:stretch gives every box in a row one height. */
-  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
-}
+/* transcribe settings: one boxed field per config option, stacked vertically.
+   Every box in the page is the same width and every control fills its box with
+   the same height, so the three cards read as one column. */
+.set-main .cfg-card { max-width: 660px; }
+.fbox-stack { display: flex; flex-direction: column; gap: 10px; }
 .fbox {
   background: var(--bg); border: 1px solid var(--line);
   border-radius: var(--radius-sm); padding: 11px 13px 12px; min-width: 0;
 }
-.fbox-wide { grid-column: 1 / -1; }
 .fbox-label { font-size: 12.5px; font-weight: 600; color: var(--ink); margin-bottom: 6px; }
-.fbox-desc { font-size: 11.5px; line-height: 1.55; color: var(--ink-3); margin-top: 6px; max-width: 68ch; }
-.fbox .fbox-ctl { display: block; width: 100%; max-width: 420px; }
-.fbox .fbox-ctl.fbox-ctl-num { max-width: 96px; }
+.fbox-desc { font-size: 11.5px; line-height: 1.55; color: var(--ink-3); margin-top: 6px; }
+.fbox .fbox-ctl {
+  display: block; width: 100%; max-width: none; height: 38px; padding: 0 11px;
+}
+.fbox select.fbox-ctl { padding-right: 32px; }
 .fbox .mp-slot { margin-bottom: 0; }
-.fbox .mp-combo { max-width: 420px; }
+.fbox .mp-combo { max-width: none; }
 .fbox .mp-item { background: var(--panel); }
 .fbox .mp-empty { padding: 0; }
 

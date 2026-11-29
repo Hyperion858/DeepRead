@@ -2203,10 +2203,10 @@ function renderTranscribeSettings() {
             </div>
             <div class="fbox">
               <div class="fbox-label">转写并发数</div>
-              <input type="number" id="cfg-asr-workers" class="fbox-ctl fbox-ctl-num" min="1" max="8">
+              <input type="number" id="cfg-asr-workers" class="fbox-ctl" min="1" max="8">
               <div class="fbox-desc">切段兜底模式的分段转写并发（2-6），整段 URL 模式不适用</div>
             </div>
-            <div class="fbox fbox-wide">
+            <div class="fbox">
               <div class="fbox-label">转写模型</div>
               <div class="mp-slot" id="tr-mp-asr"></div>
             </div>
@@ -2226,15 +2226,15 @@ function renderTranscribeSettings() {
             </div>
             <div class="fbox">
               <div class="fbox-label">字幕区域高度</div>
-              <input type="number" id="cfg-ocr-crop" class="fbox-ctl fbox-ctl-num" min="0.05" max="0.5" step="0.01">
+              <input type="number" id="cfg-ocr-crop" class="fbox-ctl" min="0.05" max="0.5" step="0.01">
               <div class="fbox-desc">画面底部保留比例，字幕不在底部时调大（0.05-0.5）</div>
             </div>
             <div class="fbox">
               <div class="fbox-label">OCR 并发数</div>
-              <input type="number" id="cfg-ocr-workers" class="fbox-ctl fbox-ctl-num" min="1" max="12">
+              <input type="number" id="cfg-ocr-workers" class="fbox-ctl" min="1" max="12">
               <div class="fbox-desc">每帧图片识别并发（3-8）</div>
             </div>
-            <div class="fbox fbox-wide">
+            <div class="fbox">
               <div class="fbox-label">OCR 模型（留空则复用翻译与精讲的主模型）</div>
               <div class="mp-slot" id="tr-mp-vision"></div>
             </div>
@@ -2254,10 +2254,10 @@ function renderTranscribeSettings() {
             </div>
             <div class="fbox">
               <div class="fbox-label">翻译并发数</div>
-              <input type="number" id="cfg-tr-workers" class="fbox-ctl fbox-ctl-num" min="1" max="8">
+              <input type="number" id="cfg-tr-workers" class="fbox-ctl" min="1" max="8">
               <div class="fbox-desc">翻译批次并发（1-6）</div>
             </div>
-            <div class="fbox fbox-wide">
+            <div class="fbox">
               <div class="fbox-label">翻译与精讲模型</div>
               <div class="mp-slot" id="tr-mp-chat"></div>
             </div>
