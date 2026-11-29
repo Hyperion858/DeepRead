@@ -132,7 +132,12 @@ _MODEL_LIMIT = {"chat": 8, "asr": 6, "vision": 6}
 def ordered_models(cfg: dict[str, Any], model_key: str,
                    role: str, list_key: str = "") -> list[str]:
     """Candidates for one call: exactly the models the user selected, in their
-    order. The selection is the single source of truth for failover."""
+    order. The selection is the single source of truth for failover.
+
+    Raises when nothing is selected: the old hardcoded fallbacks
+    (gpt-4o-mini / whisper-1 / qwen3.5-ocr) fired a call the user never asked
+    for and buried the real problem ("no model selected") under a pile of 404s.
+    """
     models: list[str] = []
     if list_key:
         for m in cfg.get(list_key) or []:
@@ -142,9 +147,7 @@ def ordered_models(cfg: dict[str, Any], model_key: str,
     if primary and primary not in models:
         models.append(primary)
     if not models:
-        default = {"chat_model": "gpt-4o-mini", "asr_model": "whisper-1", "vision_model": "qwen3.5-ocr"}.get(model_key)
-        if default:
-            models.append(default)
+        raise RuntimeError("还没有选择模型：请先到「转写设置」页为该环节选择至少一个模型")
     return models[:_MODEL_LIMIT.get(role, 8)]
 
 

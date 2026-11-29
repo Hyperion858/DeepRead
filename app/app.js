@@ -1749,9 +1749,10 @@ function renderSettings() {
           <button class="mp-del" data-uncheck="${esc(m)}" title="移除">✕</button>
         </div>`;
     }).join("") : `<div class="mp-empty">还没有获取模型 — 保存提供商后点「↻ 获取模型」拉取列表，或手动添加</div>`;
-    const searchPh = poolFetched ? `搜索模型（${poolBrowse.length} 个）` : "先点「↻ 获取模型」拉取列表";
-    const comboList = (poolFetched && poolBrowse.length)
-      ? `<div class="mp-combo-list" hidden></div>` : "";
+    const searchPh = poolFetched ? `搜索模型（${poolBrowse.length} 个）` : "直接输入模型名添加，或点「↻ 获取模型」拉取列表";
+    // always rendered: typing before the first fetch must still show the
+    // "no match — fetch the list first" hint instead of nothing at all
+    const comboList = `<div class="mp-combo-list" hidden></div>`;
     const poolHtml = p.id ? `
       <div class="mp-divider"></div>
       <div class="probe-row">
@@ -1833,10 +1834,15 @@ function renderSettings() {
         ${(isTc || isDoubao) ? "" : poolHtml}
       </div>`;
 
-    // switching interface type must re-render: tencent and openai use different fields
+    // switching interface type must re-render: tencent and openai use different
+    // fields. Collect with the kind we are LEAVING — the DOM still holds its
+    // inputs, so collecting with the NEW kind read `.p-url`/`.p-key` as empty
+    // and wiped base_url / api_key on every openai -> tencent switch.
     const kindSel = wrap.querySelector(".p-kind");
     if (kindSel) kindSel.onchange = () => {
-      collectProviders();
+      const previousKind = providers[selectedProvider]?.kind || "openai";
+      collectProviders(previousKind);
+      if (providers[selectedProvider]) providers[selectedProvider].kind = kindSel.value;
       drawProviderDetail();
     };
 
@@ -1997,10 +2003,13 @@ function renderSettings() {
     if (comboInput && addBtn) {
       comboInput.oninput = () => {
         picked = "";
-        addBtn.disabled = true;
-        if (comboListEl && poolBrowse.length) renderComboList();
+        // a typed name is addable on its own (hand-typed models must not need
+        // a fetched list); the button used to stay disabled forever, which
+        // made the `picked || value.trim()` fallback in onclick unreachable
+        addBtn.disabled = !comboInput.value.trim();
+        if (comboListEl) renderComboList();
       };
-      comboInput.onfocus = () => { if (comboListEl && poolBrowse.length) renderComboList(); };
+      comboInput.onfocus = () => { if (comboListEl) renderComboList(); };
       comboInput.onkeydown = (e) => {
         if (e.key === "Escape" && comboListEl) { comboListEl.hidden = true; return; }
         if (e.key !== "Enter") return;
@@ -2069,14 +2078,21 @@ function renderSettings() {
     }
   }
 
-  function collectProviders() {
+  /**
+   * Read the provider edit form back into `providers[selectedProvider]`.
+   *
+   * `forcedKind` collects the fields of a kind other than the one the <select>
+   * currently shows — required when the interface type was just switched and
+   * the form still renders the old kind's inputs.
+   */
+  function collectProviders(forcedKind = "") {
     if (selectedProvider < 0 || !providers[selectedProvider]) return;
     const body = document.querySelector("#stab-providers .prov-detail");
     if (!body) return;
     const cur = providers[selectedProvider];
     cur.name = body.querySelector(".p-name").value.trim() || `API ${selectedProvider + 1}`;
     const kindEl = body.querySelector(".p-kind");
-    cur.kind = kindEl ? kindEl.value : "openai";
+    cur.kind = forcedKind || (kindEl ? kindEl.value : "openai");
     const q = (sel) => { const el = body.querySelector(sel); return el ? el.value.trim() : ""; };
     if (cur.kind === "tencent") {
       cur.secret_id = q(".p-secret-id");
@@ -2234,6 +2250,49 @@ function renderTranscribeSettings() {
     doubao: "火山豆包录音文件识别无需选择模型 —— 识别能力由该 API 的 API Key / AppID 决定，在「模型配置」页里填写即可。",
   };
 
+  // Which provider kinds each role can actually drive. Mirrors ROLE_KINDS in
+  // server.py: chat / vision go through the OpenAI-compatible
+  // /chat/completions path (groq speaks it too), while asr additionally
+  // supports the two cloud channels that read credentials and ignore the model.
+  // The server rejects an explicitly submitted tencent/doubao chat/vision
+  // pick with 400, so these dropdowns must never offer one.
+  const OPENAI_LIKE_KINDS = ["openai", "groq"];
+  const ROLE_PROVIDER_KINDS = {
+    chat: OPENAI_LIKE_KINDS,
+    vision: OPENAI_LIKE_KINDS,
+    asr: [...OPENAI_LIKE_KINDS, "tencent", "doubao"],
+  };
+  // the only provider kinds with an async 整段 URL (filetrans) channel
+  const FILETRANS_KINDS = new Set(["tencent", "doubao"]);
+  // per-role cap on the failover list — mirrors lesson.py::_MODEL_LIMIT. The
+  // pipeline truncates silently; doing it here lets us say so out loud.
+  const ROLE_MODEL_LIMIT = { chat: 8, asr: 6, vision: 6 };
+  // Capability kinds no text/audio role can use. model_kind.py guesses these
+  // from model NAMES, so a wrong guess must never hide a model the user knows
+  // works: these are only ordered last and labelled, never filtered out.
+  const JUNK_KINDS = new Set(["tts", "embed", "rerank", "image", "video"]);
+
+  function capOf(model) {
+    return (cfgCache?.model_caps || {})[model] || null;
+  }
+
+  /** Capability chip, same markup the model page uses. */
+  function capChip(model) {
+    const cap = capOf(model);
+    if (!cap || cap.kind === "chat") return "";
+    return `<span class="cap-chip cap-${esc(cap.kind)}">${esc(cap.label)}</span>`;
+  }
+
+  function isJunkForRole(model) {
+    return JUNK_KINDS.has(capOf(model)?.kind || "");
+  }
+
+  /** Providers this role may use, in the order the model page lists them. */
+  function roleProviderOptions(role) {
+    const kinds = ROLE_PROVIDER_KINDS[role] || OPENAI_LIKE_KINDS;
+    return providers.filter((p) => kinds.includes(p.kind || "openai"));
+  }
+
   function providerKind(pid) {
     const prov = providers.find((p) => p.id === pid);
     return (prov && prov.kind) || "openai";
@@ -2251,6 +2310,67 @@ function renderTranscribeSettings() {
   function isModelFreeRole(role) {
     if (role !== "asr") return false;
     return Boolean(MODEL_FREE_ASR_KINDS[providerKind(roleProviderId(role))]);
+  }
+
+  /**
+   * Whether 整段 URL 识别 can be used right now.
+   *
+   * Only tencent / doubao have an async filetrans channel, and both need a
+   * public callback domain because the provider downloads the audio from us
+   * (doubao has no other channel at all; tencent degrades to segmented mode).
+   */
+  function filetransAvailability() {
+    const kind = providerKind(roleProviderId("asr"));
+    const url = (document.getElementById("tr-public-url")?.value || "").trim();
+    return { kindOk: FILETRANS_KINDS.has(kind), urlOk: Boolean(url) };
+  }
+
+  /** Grey out / annotate the 识别模式 option that the current setup cannot do. */
+  function applyAsrModeOptions() {
+    const sel = document.getElementById("tr-asr-mode");
+    if (!sel) return;
+    const av = filetransAvailability();
+    // keep whatever the user picked in this page, else the stored value
+    const want = sel.value || cfgCache?.asr_mode || "segmented";
+    const note = av.kindOk
+      ? (av.urlOk ? "" : "（需先填公网回调域名）")
+      : "（仅腾讯云/豆包支持）";
+    sel.innerHTML =
+      `<option value="segmented">切段直传（兜底模式 · 默认）</option>` +
+      `<option value="filetrans"${av.kindOk ? "" : " disabled"}>` +
+      `整段 URL 识别（腾讯云 filetrans / 豆包，需公网回调域名）${note}</option>`;
+    // an option we just disabled must not stay selected
+    sel.value = (want === "filetrans" && av.kindOk) ? "filetrans" : "segmented";
+  }
+
+  /** Redraw a role picker (and anything that quotes it). */
+  function redrawRole(role) {
+    drawRolePicker(role);
+    // the OCR picker states which chat model it falls back to, so it has to
+    // follow the chat selection
+    if (role === "chat") drawRolePicker("vision");
+  }
+
+  /**
+   * Append one model to a provider's global pool and re-read the config.
+   *
+   * put_config prunes role model lists against a *known* pool, so a model that
+   * only exists in this page's picker would be dropped by the next Save. The
+   * PUT replaces the whole `global_models` table, hence the spread of the
+   * existing keys.
+   */
+  async function addToGlobalPool(pid, model) {
+    if (!pid) { toast("请先选择一个 API 提供商"); return false; }
+    const pool = { ...(cfgCache?.global_models || {}) };
+    pool[pid] = [...new Set([...(pool[pid] || []), model])];
+    try {
+      await api("/api/config", { method: "PUT", body: JSON.stringify({ global_models: pool }) });
+      cfgCache = await api("/api/config");
+      return true;
+    } catch (err) {
+      toast("保存模型到全局列表失败: " + err.message);
+      return false;
+    }
   }
 
   function drawRolePicker(role) {
@@ -2272,12 +2392,13 @@ function renderTranscribeSettings() {
     const pool = globalPoolFor(pid);
     const availAll = pool;                    // everything, incl. already chosen
     const avail = pool.filter((m) => !chosen.includes(m));   // still addable
+    const maxModels = ROLE_MODEL_LIMIT[role] || 8;
     const rows = chosen.length ? chosen.map((m, i) => {
       const bad = healthFor(pid, m);
       return `
         <div class="mp-item ${bad ? "bad" : ""}">
           <span class="mp-idx">${i + 1}</span>
-          <span class="mp-name" title="${esc(m)}">${esc(m)}</span>
+          <span class="mp-name" title="${esc(m)}">${esc(m)}</span>${capChip(m)}
           ${bad ? `<span class="mp-bad" title="${esc(bad.message || "上次调用失败")}">⚠ 报错</span>` : ""}
           <button class="mp-up" data-up="${i}" title="上移" ${i === 0 ? "disabled" : ""}>▲</button>
           <button class="mp-del" data-del="${i}" title="移除">✕</button>
@@ -2289,6 +2410,13 @@ function renderTranscribeSettings() {
     const poolHint = pool.length
       ? ""
       : `<div class="mp-warn">该 API 还没有全局模型 —— 可到「模型配置」页点「↻ 获取模型」，或直接用下方「＋ 手动添加」输入模型名。</div>`;
+    // vision may stay empty: OCR then reuses the chat primary (same provider
+    // chain), which may not accept images at all — say so instead of guessing
+    const visionHint = (role === "vision" && !chosen.length)
+      ? (rolePicked.chat.length
+        ? `<div class="mp-hint" id="tr-vision-fallback">未选择 OCR 模型时，将使用「翻译与精讲」的主模型 <b>${esc(rolePicked.chat[0])}</b>（可能不支持图片输入）。</div>`
+        : `<div class="mp-hint" id="tr-vision-fallback">未选择任何模型，OCR 将被跳过（不提取画面字幕，只保留语音字幕）。</div>`)
+      : "";
     const recommendHint = role === "asr"
       ? `<div class="mp-hint" style="margin-top:8px">💡 推荐 <b>qwen-audio-3.0-asr-flash</b>：走原生识别接口，返回<b>逐词精确时间戳</b>，字幕对得准。<b>qwen3.x-omni-flash</b> 也能转写，但没有时间戳（字幕只能估算）。</div>`
       : "";
@@ -2302,21 +2430,21 @@ function renderTranscribeSettings() {
         </div>
         <button class="mp-manual-add" title="手动输入模型名">＋ 手动添加</button>
       </div>
-      <div class="mp-hint">点候选项直接加入；可多选，按顺序尝试：第一个是主模型，报错时自动换下一个。</div>${recommendHint}`;
+      <div class="mp-hint">点候选项直接加入；可多选，按顺序尝试：第一个是主模型，报错时自动换下一个。每个环节最多 ${maxModels} 个。</div>${recommendHint}${visionHint}`;
 
     slot.querySelectorAll("[data-up]").forEach((btn) => {
       btn.onclick = () => {
         const i = +btn.dataset.up;
         if (i > 0) {
           [chosen[i - 1], chosen[i]] = [chosen[i], chosen[i - 1]];
-          drawRolePicker(role);
+          redrawRole(role);
         }
       };
     });
     slot.querySelectorAll("[data-del]").forEach((btn) => {
       btn.onclick = () => {
         chosen.splice(+btn.dataset.del, 1);
-        drawRolePicker(role);
+        redrawRole(role);
       };
     });
     // same searchable-dropdown behaviour as the model page: type to filter,
@@ -2327,16 +2455,23 @@ function renderTranscribeSettings() {
       const renderCombo = () => {
         const q = comboInput.value.toLowerCase().trim();
         // include already-chosen models (dimmed) so it's clear they are in the
-        // list, not missing from the provider
+        // list, not missing from the provider. Capability chips + a stable
+        // sort put the can-never-work kinds (tts / embed / image …) last —
+        // they are still offered, because the classifier guesses from names.
         const matches = availAll
           .filter((m) => !q || m.toLowerCase().includes(q))
+          .slice()
+          .sort((a, b) => (isJunkForRole(a) ? 1 : 0) - (isJunkForRole(b) ? 1 : 0))
           .slice(0, 300);
         comboList.innerHTML = matches.length
           ? matches.map((m) => {
               const already = chosen.includes(m);
+              const warn = isJunkForRole(m)
+                ? `<span class="mp-combo-tag" style="color:#b45309">可能不适用</span>`
+                : "";
               return already
-                ? `<div class="mp-combo-item picked">${esc(m)}<span class="mp-combo-tag">已添加</span></div>`
-                : `<div class="mp-combo-item" data-pick="${esc(m)}">${esc(m)}</div>`;
+                ? `<div class="mp-combo-item picked">${esc(m)}${capChip(m)}${warn}<span class="mp-combo-tag">已添加</span></div>`
+                : `<div class="mp-combo-item" data-pick="${esc(m)}">${esc(m)}${capChip(m)}${warn}</div>`;
             }).join("")
           : `<div class="mp-combo-none">无匹配模型</div>`;
         comboList.hidden = false;
@@ -2344,9 +2479,14 @@ function renderTranscribeSettings() {
           el.onclick = (ev) => {
             ev.stopPropagation();
             const m = el.dataset.pick;
-            if (m && !chosen.includes(m)) chosen.push(m);
+            if (!m || chosen.includes(m)) return;
+            if (chosen.length >= maxModels) {
+              toast(`每个环节最多 ${maxModels} 个模型，超出部分不会生效`);
+              return;
+            }
+            chosen.push(m);
             roleFilter[role] = "";
-            drawRolePicker(role);
+            redrawRole(role);
           };
         });
       };
@@ -2364,10 +2504,20 @@ function renderTranscribeSettings() {
       manualBtn.onclick = async () => {
         const name = await inputDialog("添加模型", "输入模型名称：");
         const clean = (name || "").trim();
-        if (clean && !chosen.includes(clean)) {
-          chosen.push(clean);
-          drawRolePicker(role);
+        if (!clean) return;
+        if (chosen.includes(clean)) { toast(`${clean} 已在列表中`); return; }
+        if (chosen.length >= maxModels) {
+          toast(`每个环节最多 ${maxModels} 个模型，超出部分不会生效`);
+          return;
         }
+        // Write it into the provider's global pool FIRST: put_config prunes
+        // role lists against a pool it knows, so a name that only lives in
+        // this picker would vanish on the next Save. If the PUT fails we do
+        // NOT add it to the picker — an entry that cannot be saved is a lie.
+        const saved = await addToGlobalPool(pid, clean);
+        if (!saved) return;
+        chosen.push(clean);
+        redrawRole(role);
       };
     }
   }
@@ -2375,14 +2525,26 @@ function renderTranscribeSettings() {
   function drawAllRolePickers() { ROLE_META.forEach((r) => drawRolePicker(r.key)); }
 
   function drawRoleProviders() {
-    const opts = () => providers.map((p) =>
-      `<option value="${esc(p.id)}">${esc(p.name || p.id)}</option>`).join("");
     ROLE_META.forEach((r) => {
       const sel = document.getElementById(`tr-prov-${r.key}`);
       if (!sel) return;
       const prev = sel.value || cfgCache?.[r.provKey] || "";
-      sel.innerHTML = opts() || `<option value="">（请先在模型配置页添加 API）</option>`;
-      if (prev && providers.some((p) => p.id === prev)) sel.value = prev;
+      // Only the kinds this role can drive. put_config answers an explicitly
+      // submitted tencent/doubao chat/vision provider with 400, so offering
+      // one here would only produce a save that fails.
+      const legal = roleProviderOptions(r.key);
+      sel.innerHTML = legal.length
+        ? legal.map((p) => `<option value="${esc(p.id)}">${esc(p.name || p.id)}</option>`).join("")
+        : `<option value="">（请先在模型配置页添加 API）</option>`;
+      // Assigning a value that is not among the options silently does nothing
+      // and the browser keeps the FIRST option — which may itself be an
+      // illegal kind. So pick explicitly: keep a still-legal stored value,
+      // otherwise fall back to the first legal provider.
+      if (prev && legal.some((p) => p.id === prev)) {
+        sel.value = prev;
+      } else {
+        sel.value = legal.length ? legal[0].id : "";
+      }
       // switching provider must reload that provider's chosen models: the old
       // selection belongs to the previous provider's pool and no longer applies
       sel.onchange = () => {
@@ -2395,9 +2557,11 @@ function renderTranscribeSettings() {
           const pool = globalPoolFor(sel.value);
           rolePicked[r.key] = rolePicked[r.key].filter((m) => pool.includes(m));
         }
-        drawRolePicker(r.key);
+        if (r.key === "asr") applyAsrModeOptions();   // filetrans depends on kind
+        redrawRole(r.key);
       };
     });
+    applyAsrModeOptions();
   }
 
   async function init() {
@@ -2415,6 +2579,9 @@ function renderTranscribeSettings() {
     document.getElementById("cfg-tr-workers").value = cfgCache.translate_workers || 3;
     document.getElementById("tr-asr-mode").value = cfgCache.asr_mode || "segmented";
     document.getElementById("tr-public-url").value = cfgCache.public_base_url || "";
+    const urlInput = document.getElementById("tr-public-url");
+    // the domain decides whether filetrans is usable at all — re-evaluate live
+    if (urlInput) urlInput.oninput = () => applyAsrModeOptions();
     drawRoleProviders();
     // a model-free ASR provider (tencent/doubao) has no model to carry over —
     // discard whatever the stored config still holds so the picker state and
@@ -2430,6 +2597,19 @@ function renderTranscribeSettings() {
     // tencent / doubao transcribe without any model name — skip the check
     const asrModelFree = isModelFreeRole("asr");
     if (!asrModelFree && !rolePicked.asr.length) { toast("请为「语音转写」选择至少一个模型"); return; }
+    const asrMode = document.getElementById("tr-asr-mode").value || "segmented";
+    const publicUrl = document.getElementById("tr-public-url").value.trim();
+    if (asrMode === "filetrans") {
+      // only tencent / doubao have a filetrans channel, and both need the
+      // provider to download the audio from us. A doubao provider set to
+      // segmented is NOT an error (it always transcribes whole files) — the
+      // check fires only when filetrans was actually asked for.
+      const kindOk = FILETRANS_KINDS.has(providerKind(document.getElementById("tr-prov-asr").value));
+      if (!kindOk || !publicUrl) {
+        toast("整段 URL 识别需要腾讯云/豆包提供商，并填写公网回调域名");
+        return;
+      }
+    }
     const body = {
       chat_models: rolePicked.chat,
       asr_models: rolePicked.asr,
@@ -2441,8 +2621,8 @@ function renderTranscribeSettings() {
       ocr_bottom_crop: parseFloat(document.getElementById("cfg-ocr-crop").value) || 0.22,
       asr_workers: parseInt(document.getElementById("cfg-asr-workers").value, 10) || 4,
       translate_workers: parseInt(document.getElementById("cfg-tr-workers").value, 10) || 3,
-      asr_mode: document.getElementById("tr-asr-mode").value || "segmented",
-      public_base_url: document.getElementById("tr-public-url").value.trim(),
+      asr_mode: asrMode,
+      public_base_url: publicUrl,
     };
     ROLE_META.forEach((r) => {
       body[`${r.key}_model`] = rolePicked[r.key][0] || "";

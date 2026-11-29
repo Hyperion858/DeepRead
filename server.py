@@ -1218,12 +1218,20 @@ async def list_models(provider_id: str = ""):
     try:
         async with httpx.AsyncClient(timeout=20) as client:
             r = await client.get(f"{base}/models", headers=headers)
-        if r.status_code != 200:
-            raise HTTPException(502, f"获取模型列表失败 HTTP {r.status_code}")
-        data = r.json().get("data", [])
-        ids = [m.get("id") for m in data if m.get("id")]
     except httpx.HTTPError as exc:
         raise HTTPException(502, f"连接失败: {exc}")
+    if r.status_code != 200:
+        raise HTTPException(502, f"获取模型列表失败 HTTP {r.status_code}: {r.text[:200]}")
+    # a gateway that answers 200 with an HTML error page used to blow up inside
+    # r.json() and surface as an opaque 500 — say what actually came back
+    try:
+        payload = r.json()
+    except Exception:  # noqa: BLE001 — non-JSON body
+        raise HTTPException(502, "返回内容不是 OpenAI 兼容的模型列表: " + (r.text or "")[:200])
+    data = payload.get("data", []) if isinstance(payload, dict) else []
+    if not isinstance(data, list):
+        raise HTTPException(502, "返回内容不是 OpenAI 兼容的模型列表: " + (r.text or "")[:200])
+    ids = [m.get("id") for m in data if isinstance(m, dict) and m.get("id")]
     # T37: persist the fetched model list per provider so the dropdowns work
     # after restart / offline. Fresh list replaces the previously fetched one
     # but custom hand-typed models (absent from the provider list) survive.
