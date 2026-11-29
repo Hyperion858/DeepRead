@@ -166,6 +166,39 @@ class TestDetectCaptionBand:
         with patch.object(ocr, "_gray_frame", fake):
             assert ocr.detect_caption_band(tmp_path / "v.mp4", 600.0) is None
 
+    def test_bilingual_block_does_not_pollute_its_own_baseline(self, tmp_path: Path):
+        """The live bilingual frame, reproduced.
+
+        An 8-row Chinese line at 68%–76% and an English line 13 rows below it.
+        At a 12-row neighbourhood every middle row of the Chinese block was
+        inside its own baseline window, so nothing there voted, the detector
+        returned only the English strip, and the crop sliced the Chinese line
+        off the top. The window has to be wider than the block.
+        """
+        rows, width = 100, ocr.BAND_PROBE_WIDTH
+        buf = bytearray()
+        for y in range(rows):
+            if 68 <= y < 76:                       # thin CJK strokes, energy 8
+                buf.extend(120 if x % 2 else 128 for x in range(width))
+            elif 82 <= y < 88 or 89 <= y < 95:     # bold Latin, one-row gap
+                buf.extend(255 if x % 2 else 0 for x in range(width))
+            else:                                  # smooth background
+                buf.extend(40 + (x * 30 // width) for x in range(width))
+        frame = bytes(buf)
+
+        def fake(media_path, t, width_=width):
+            return frame, width_
+
+        with patch.object(ocr, "_gray_frame", fake):
+            band = ocr.detect_caption_band(tmp_path / "v.mp4", 600.0)
+        assert band is not None
+        top, _height = band
+        assert top <= 0.68, "the Chinese line's top edge must be inside the crop"
+        # the OCR box runs from there to the frame bottom, so the English line
+        # is covered too — that is the whole point of not using the tight box
+        grown = float(ocr._band_filter(band).split("ih*")[1].split(":")[0])
+        assert abs((top + grown) - 1.0) < 1e-3
+
     def test_thin_but_real_strip_gets_the_minimum_height(self, tmp_path: Path):
         fake, _ = _stub_frames((96, 98))
         with patch.object(ocr, "_gray_frame", fake):

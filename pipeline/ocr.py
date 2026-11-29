@@ -57,7 +57,15 @@ BAND_SEARCH_FROM = 0.45     # captions never live above this fraction
 BAND_PAD = 0.012            # pad the detected run so glyph ascenders survive
 BAND_BRIDGE_ROWS = 6        # a two-line subtitle is ONE strip; at 90 rows a
                             # line gap is 2-5 rows, so bridge that much
-BAND_NEIGHBOURHOOD = 6      # rows either side that define "locally elevated"
+BAND_NEIGHBOURHOOD = 10     # rows either side that define "locally elevated".
+                            # Must stay wider than the thickest single caption
+                            # block, or the block pollutes its own baseline: a
+                            # bilingual frame has an 8-row Chinese line, and at
+                            # +/-6 (12-row window) those 8 rows were the
+                            # majority, the median landed on the glyphs, and
+                            # every middle row went unvoted — the detector then
+                            # returned the English line below it and the crop
+                            # sliced the Chinese line clean off.
 BAND_CONTRAST_RATIO = 0.15  # a text row beats its neighbourhood by 15%
 BAND_CONTRAST_FLOOR = 1.0   # ...and by at least this much, on flat footage
 BAND_MIN_HEIGHT = 0.05      # never hand scene detection a 1-row sliver
@@ -195,12 +203,15 @@ def detect_caption_band(
             if not around:
                 continue
             # The baseline is the middle of the neighbourhood: text has to be
-            # a minority of a 2*BAND_NEIGHBOURHOOD window to read as text.
-            # That holds for every real caption (a line is 3-6 rows at this
-            # thumbnail size) and is what keeps textured footage — grass, a
-            # printed jacket — from reading as text everywhere. A full-frame
-            # title card is the one case it does not cover, and that is fine:
-            # a title card is not a subtitle, and the caller falls back.
+            # a minority of the 2*BAND_NEIGHBOURHOOD window to read as text.
+            # Real captions are 3-8 rows at this thumbnail size (a 1080p line
+            # scaled to 160 px wide), so the window has to be comfortably
+            # wider than that — see the constant's comment for what happened
+            # at 12 rows. The same minority rule is what keeps textured
+            # footage — grass, a printed jacket — from reading as text
+            # everywhere. A full-frame title card is the one case it does not
+            # cover, and that is fine: a title card is not a subtitle, and the
+            # caller falls back to the generous bottom strip.
             base = around[len(around) // 2]
             if e[y] - base > max(base * BAND_CONTRAST_RATIO, BAND_CONTRAST_FLOOR):
                 votes[y] += 1
