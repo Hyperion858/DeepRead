@@ -211,6 +211,13 @@ def test_dead_asr_provider_reset_guard_still_works(app_api):
     assert client.put("/api/config", json={"providers": [OPENAI]}).status_code == 200
 
     cfg = client.get("/api/config").json()
-    assert cfg["asr_provider"] == "op1", (
-        "dangling asr_provider must fall back to a live provider"
+    # A dangling asr_provider must never point at a provider that no longer
+    # exists. HOW it gets repaired is still open (P1-2: reset to "" so the
+    # generate guard errors out, or pick the first ASR-capable provider) — so
+    # assert the invariant, not the policy.
+    # TODO(P1-2): tighten once the remap policy is decided.
+    live_ids = {"op1"}
+    assert cfg["asr_provider"] in live_ids, (
+        f"dangling asr_provider left pointing at a dead provider: {cfg['asr_provider']!r}"
     )
+    assert cfg["asr_provider"] != "tc1"

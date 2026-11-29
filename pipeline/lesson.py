@@ -123,9 +123,16 @@ def chat_with_failover(
     raise RuntimeError("所有模型均失败: " + " | ".join(errors[-3:]))
 
 
-def _resolve_provider(cfg: dict[str, Any], provider_key: str) -> dict[str, Any]:
+def _resolve_provider(cfg: dict[str, Any], provider_key: str,
+                      fallback_key: str = "") -> dict[str, Any]:
+    """Resolve the provider for a role.
+
+    `provider_key` wins; when it is empty/unset, `fallback_key` is consulted so
+    a caller can express ocr._vision_provider's chain (dedicated -> chat ->
+    providers[0]) without an `or` that silently never runs.
+    """
     providers = cfg.get("providers") or []
-    pid = cfg.get(provider_key)
+    pid = cfg.get(provider_key) or (cfg.get(fallback_key) if fallback_key else "")
     prov = next((p for p in providers if p.get("id") == pid), None)
     if prov is None and providers:
         prov = providers[0]
@@ -217,7 +224,11 @@ def ocr_with_failover(
     import base64 as _base64
     import httpx as _httpx
 
-    prov = _resolve_provider(cfg, "vision_provider") or _resolve_provider(cfg, "chat_provider")
+    # dedicated -> chat -> providers[0]: the same chain ocr._vision_provider
+    # documents. Passing fallback_key keeps that chain inside one call — an
+    # `or` on the outside never fires, since _resolve_provider already returns
+    # providers[0] for an unknown id.
+    prov = _resolve_provider(cfg, "vision_provider", fallback_key="chat_provider")
     base = prov.get("base_url", "").rstrip("/")
     key = prov.get("api_key", "")
     if not base:
