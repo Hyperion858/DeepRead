@@ -20,7 +20,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 import uvicorn
@@ -784,9 +784,13 @@ def set_stage(cid: str, stage: str, detail: str = "", progress: float | None = N
               runlog: bool = True) -> None:
     """Update status.json (and, unless ``runlog=False``, the course runlog).
 
-    T36: in-stage progress callbacks pass runlog=False — the old behavior
-    flooded the course log with 「转写分段 X/N」「OCR 识别 X/N 帧」 noise;
-    stages now log one entry at start and one summary at completion.
+    Two kinds of writes go through here:
+
+    * **milestones** — a stage starts/ends, a channel is skipped, an error is
+      raised. ``runlog=True`` (default), always logged.
+    * **in-stage ticks** — percentages coming from worker threads. Those pass
+      ``runlog=False`` here and go through :func:`runlog_progress` instead, so
+      the log gets real-time feedback without one line per worker callback.
     """
     # serialize the read-modify-write on status.json: worker threads emit
     # progress callbacks concurrently and a torn update used to lose fields
@@ -815,6 +819,53 @@ def set_stage(cid: str, stage: str, detail: str = "", progress: float | None = N
             "progress": status.get("progress"),
             "level": "error" if stage == "error" else ("warn" if stage == "cancelled" else "info"),
         })
+
+
+# In-stage progress ticks DO reach the run log — the log view polls every 2.5s,
+# so anything faster than that is invisible on screen while still costing disk.
+# 1.5s per course keeps the log feeling live without one line per worker
+# callback (a 80-frame OCR pass would otherwise add 80 lines).
+RUNLOG_TICK_MIN_GAP = 1.5
+_RUNLOG_TICK_LOCK = threading.Lock()
+_RUNLOG_TICK_AT: dict[str, float] = {}
+
+
+def runlog_progress(cid: str, stage: str, msg: str,
+                    progress: float | None = None, level: str = "info") -> None:
+    """Append one in-stage progress line, rate-limited per course."""
+    if not (msg or "").strip():
+        return
+    now = time.time()
+    with _RUNLOG_TICK_LOCK:
+        if now - _RUNLOG_TICK_AT.get(cid, 0.0) < RUNLOG_TICK_MIN_GAP:
+            return
+        _RUNLOG_TICK_AT[cid] = now
+    append_runlog(cid, {
+        "stage": stage, "level": level, "message": msg,
+        "detail": msg, "progress": progress,
+    })
+
+
+def _progress_pair(cid: str, stage: str, lo: float, span: float) -> Callable[[float, str], None]:
+    """Build a ``progress_cb`` for a pipeline stage.
+
+    One callback, two sinks: the live panel (status.json bar + detail, every
+    tick) and the run log (rate-limited, see ``runlog_progress``).
+    """
+    def cb(p: float, msg: str) -> None:
+        pct = lo + span * p
+        # panel first: a cancelled run raises here, before the log line is added
+        set_stage(cid, stage, msg, pct, runlog=False)
+        runlog_progress(cid, stage, msg, pct)
+    return cb
+
+
+def _fmt_dur(seconds: float) -> str:
+    """9分11秒 / 42秒 — the unit a human reads faster than 551.0s."""
+    total = int(round(float(seconds or 0)))
+    if total < 60:
+        return f"{total}秒"
+    return f"{total // 60}分{total % 60:02d}秒"
 
 
 def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = None) -> None:
@@ -873,6 +924,8 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
             if norm_dur > 0:
                 meta["duration"] = norm_dur
                 write_json(cdir / "meta.json", meta)
+                set_stage(cid, "preparing",
+                          f"媒体时长 {_fmt_dur(norm_dur)}，A/V 时长一致", 0.03)
 
             embedded_lines: list[dict[str, Any]] = []
             ocr_lines: list[dict[str, Any]] = []
@@ -891,6 +944,9 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
                 embedded_lines = extract_subtitle_channel(media_path, cdir)
                 if not embedded_lines:
                     set_stage(cid, "subtitles", "无内嵌字幕轨", 0.08)
+                else:
+                    set_stage(cid, "subtitles",
+                              f"内嵌字幕轨 {len(embedded_lines)} 条", 0.08)
 
             # 2. ASR first: the transcript is the timeline backbone, and the
             # OCR sampling below is guided by where speech actually is
@@ -929,20 +985,20 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
                     _asr_label = "豆包"
                 else:
                     _asr_label = (cfg.get("asr_model") or "").strip() or "未指定模型"
-                set_stage(cid, "transcribing", f"调用转写 API 中…（{_asr_label}）", 0.15)
+                _asr_workers = max(1, int(cfg.get("asr_workers") or 4))
+                _asr_mode_label = ("整段 URL 识别" if audio_url else
+                                   ("切段直传" if _kind == "tencent" else "兼容接口直传"))
+                set_stage(cid, "transcribing", f"调用转写 API 中…（{_asr_label} · {_asr_mode_label} · 并发 {_asr_workers}）", 0.15)
                 asr_segments = transcribe(
                     media_path,
                     cfg=cfg,
                     workdir=cdir,
-                    progress_cb=lambda p, msg: set_stage(cid, "transcribing", msg, 0.15 + 0.55 * p, runlog=False),
-                    # milestones (task id, completion, failure) get a permanent
-                    # log line; the every-10s phase ticks stay panel-only
-                    note_cb=lambda msg: append_runlog(cid, {
-                        "stage": "transcribing", "level": "info",
-                        "message": msg, "detail": msg,
-                    }),
+                    progress_cb=_progress_pair(cid, "transcribing", 0.15, 0.55),
+                    # milestones (task id, completion, failure) go through
+                    # set_stage so they inherit the current percentage
+                    note_cb=lambda msg: set_stage(cid, "transcribing", msg),
                     should_cancel=lambda: bool(job and job.cancelled),
-                    workers=max(1, int(cfg.get("asr_workers") or 4)),
+                    workers=_asr_workers,
                     audio_url=audio_url,
                 )
                 # T36: one completion summary for the whole ASR stage
@@ -971,14 +1027,19 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
                     log_event("runtime", "字幕轨可信，跳过 OCR 通道", course_id=cid)
                 else:
                     step += 1
-                    set_stage(cid, "ocr", "OCR 识别画面硬字幕…", 0.72)
+                    _ocr_workers = max(1, int(cfg.get("ocr_workers") or 6))
+                    _ocr_interval = max(0.5, float(cfg.get("ocr_interval") or 1.0))
+                    _ocr_budget = int(cfg.get("ocr_max_frames") or 80)
+                    set_stage(cid, "ocr",
+                              f"OCR 识别画面硬字幕…（预算 {_ocr_budget} 帧 · 并发 {_ocr_workers}"
+                              f" · 静音段每 {_ocr_interval:.1f}s 一帧）", 0.72)
                     try:
                         ocr_lines = extract_ocr_subtitles(
                             media_path, cdir, cfg,
-                            progress_cb=lambda p, msg: set_stage(cid, "ocr", msg, 0.72 + 0.18 * p, runlog=False),
+                            progress_cb=_progress_pair(cid, "ocr", 0.72, 0.18),
                             should_cancel=lambda: bool(job and job.cancelled),
-                            workers=max(1, int(cfg.get("ocr_workers") or 6)),
-                            interval=max(0.5, float(cfg.get("ocr_interval") or 1.0)),
+                            workers=_ocr_workers,
+                            interval=_ocr_interval,
                             speech_spans=asr_segments,
                         )
                     except Exception as ocr_exc:  # noqa: BLE001 — OCR is best-effort
@@ -1052,7 +1113,7 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
             lesson = generate_lesson(
                 segments,
                 cfg=cfg,
-                progress_cb=lambda p, msg: set_stage(cid, "generating", msg, 0.92 + 0.07 * p, runlog=False),
+                progress_cb=_progress_pair(cid, "generating", 0.92, 0.07),
                 should_cancel=lambda: bool(job and job.cancelled),
             )
             write_json(cdir / "lesson.json", lesson)
