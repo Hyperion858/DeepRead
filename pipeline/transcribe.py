@@ -1026,7 +1026,14 @@ def _provider(cfg: dict[str, Any]) -> dict[str, Any]:
         mode = "doubao"
     elif kind == "groq":
         mode = "api"
-        base = base or "https://api.groq.com/openai/v1"
+        # No endpoint is filled in on the user's behalf: an empty Base URL is a
+        # configuration error to report, not something to guess. The known Groq
+        # address lives in the input's placeholder, never in the saved value.
+        if not base:
+            raise RuntimeError(
+                "Groq 的 Base URL 未配置：请到「设置 → API」里填写"
+                "（系统不会自动填入默认地址）"
+            )
     else:
         mode = mode_for_model(model, base)
 
@@ -1037,7 +1044,7 @@ def _provider(cfg: dict[str, Any]) -> dict[str, Any]:
         "secret_id": prov.get("secret_id", ""),
         "secret_key": prov.get("secret_key", ""),
         "app_id": prov.get("app_id", ""),
-        "region": prov.get("region", "ap-guangzhou"),
+        "region": prov.get("region", ""),
         "engine": prov.get("engine", ""),
     }
 
@@ -1140,7 +1147,7 @@ def _transcribe_whole_file(
                 audio_url,
                 secret_id=prov.get("secret_id", ""),
                 secret_key=prov.get("secret_key", ""),
-                region=prov.get("region") or "ap-guangzhou",
+                region=prov.get("region", ""),
                 engine=prov.get("engine", ""),
             )
         if mode == "doubao":
@@ -1338,7 +1345,7 @@ def transcribe(
                     parts[i],
                     secret_id=prov.get("secret_id", ""),
                     secret_key=prov.get("secret_key", ""),
-                    region=prov.get("region") or "ap-guangzhou",
+                    region=prov.get("region", ""),
                     engine=prov.get("engine", ""),
                 )
             except Exception as exc:  # noqa: BLE001

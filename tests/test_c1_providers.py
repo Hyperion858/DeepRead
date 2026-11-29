@@ -89,6 +89,7 @@ def test_tencent_transcribe_url_request_format_and_parse(monkeypatch):
     monkeypatch.setattr(tc, "_call", fake_call)
     segs = tc.transcribe_url("https://pub.example/media/m1/audio.mp3?token=t&e=1",
                              secret_id="AKIDfake", secret_key="fakekey",
+                             region="ap-shanghai", engine="16k_zh_en",
                              poll_interval=0.0)
     # request format: URL source, whole file, punctuation split, mono 16k
     assert captured["actions"][0] == "CreateRecTask"
@@ -99,7 +100,8 @@ def test_tencent_transcribe_url_request_format_and_parse(monkeypatch):
     assert "Data" not in p and "DataLen" not in p
     assert p["ResTextFormat"] == 3
     assert p["ChannelNum"] == 1
-    assert p["EngineModelType"] == tc.DEFAULT_ENGINE
+    # the configured engine is passed through verbatim — nothing is substituted
+    assert p["EngineModelType"] == "16k_zh_en"
     # file-relative parse: empty sentences dropped, ms -> s
     assert len(segs) == 1
     assert segs[0]["start"] == 0.5 and segs[0]["end"] == 2.0
@@ -113,6 +115,72 @@ def test_tencent_transcribe_url_rejects_empty_url():
         tc.transcribe_url("", secret_id="a", secret_key="b")
 
 
+# --------------------------------------------------------------------------
+# No-default policy: a missing engine / region must fail loudly
+# --------------------------------------------------------------------------
+
+def test_tencent_engine_has_no_default():
+    """A missing engine is an error, not a silent substitution.
+
+    The engine decides whether the 10h/month free grant applies or the account
+    is billed per audio second, so guessing it is never acceptable.
+    """
+    import pytest
+    for blank in ("", "   "):
+        with pytest.raises(RuntimeError, match="识别引擎"):
+            tc.transcribe_url("https://x/a.mp3", secret_id="a", secret_key="b",
+                              region="ap-guangzhou", engine=blank, poll_interval=0.0)
+    assert not hasattr(tc, "DEFAULT_ENGINE"), "the engine default must stay deleted"
+
+
+def test_tencent_region_has_no_default():
+    import pytest
+    # _sign_request fails before any network call is attempted
+    with pytest.raises(RuntimeError, match="地域"):
+        tc.transcribe_url("https://x/a.mp3", secret_id="a", secret_key="b",
+                          engine="16k_zh-PY", poll_interval=0.0)
+
+
+def test_generate_guard_reports_missing_engine_and_region(app_api):
+    """The pre-flight guard names the missing setting instead of falling back."""
+    import pytest
+    from conftest import TENCENT
+
+    _, server = app_api
+    for field, needle in (("engine", "识别引擎未配置"), ("region", "地域未配置")):
+        prov = dict(TENCENT)
+        prov[field] = ""
+        cfg = {"providers": [prov], "asr_provider": "tc1"}
+        with pytest.raises(Exception) as exc:
+            server._ensure_asr_provider_ready(cfg)
+        assert needle in str(getattr(exc.value, "detail", exc.value))
+
+
+def test_config_can_clear_a_saved_engine(app_api):
+    """`engine: ""` must clear, `engine` absent must keep.
+
+    Without this a value saved once could never be un-set — the old fallback
+    resurrected it on every save.
+    """
+    from conftest import TENCENT
+    client, _ = app_api
+
+    assert client.put("/api/config", json={"providers": [dict(TENCENT)]}).status_code == 200
+    cleared = dict(TENCENT)
+    cleared["engine"] = ""
+    assert client.put("/api/config", json={"providers": [cleared]}).status_code == 200
+    prov = next(p for p in client.get("/api/config").json()["providers"] if p["id"] == "tc1")
+    assert prov["engine"] == ""
+
+    # a payload that omits the key entirely keeps what is stored
+    assert client.put("/api/config", json={"providers": [dict(TENCENT)]}).status_code == 200
+    no_key = {k: v for k, v in TENCENT.items() if k != "engine"}
+    assert client.put("/api/config", json={"providers": [no_key]}).status_code == 200
+    prov = next(p for p in client.get("/api/config").json()["providers"] if p["id"] == "tc1")
+    assert prov["engine"] == "16k_zh"
+
+
+
 def test_tencent_transcribe_native_inline_format(monkeypatch, tmp_path):
     captured: dict[str, Any] = {}
     monkeypatch.setattr(tc, "_call", lambda *a, **k: (
@@ -123,7 +191,8 @@ def test_tencent_transcribe_native_inline_format(monkeypatch, tmp_path):
     raw = b"fakeaudio" * 10
     part.write_bytes(raw)
     try:
-        tc.transcribe_native(part, "AKIDfake", "fakekey", poll_interval=0.0)
+        tc.transcribe_native(part, "AKIDfake", "fakekey", region="ap-guangzhou",
+                             engine="16k_zh-PY", poll_interval=0.0)
     except RuntimeError:
         pass  # poll failure is fine — we only assert the CREATE format
     p = captured["payload"]
@@ -249,6 +318,12 @@ def test_provider_routes_by_kind():
 
     groq_cfg = {"providers": [{"id": "g1", "kind": "groq", "api_key": "k", "base_url": ""}],
                 "asr_provider": "g1", "asr_model": "whisper-large-v3"}
+    import pytest
+    # an empty Base URL is a config error, never silently replaced by the
+    # well-known Groq endpoint
+    with pytest.raises(RuntimeError, match="Base URL"):
+        tr._provider(groq_cfg)
+    groq_cfg["providers"][0]["base_url"] = "https://api.groq.com/openai/v1"
     prov = tr._provider(groq_cfg)
     assert prov["mode"] == "api"
     assert prov["base_url"] == "https://api.groq.com/openai/v1"

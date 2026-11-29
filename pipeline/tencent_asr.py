@@ -32,11 +32,21 @@ VERSION = "2019-06-14"
 # 5MB upstream cap applies to the base64 payload; stay a little under.
 MAX_DATA_BYTES = 3_600_000
 
-# Defaults to a 基础版 engine: the 10h/month free grant only covers 基础版
-# (16k_zh-PY / 16k_en / 16k_zh); 大模型版 engines are billed per audio second.
-# Must match the front-end default in app/app.js so what the settings page shows
-# is what actually runs.
-DEFAULT_ENGINE = "16k_zh-PY"
+def _required(value: str, field: str) -> str:
+    """Return a stripped config value, or fail loudly.
+
+    Nothing is ever substituted here. Which engine runs decides whether the free
+    monthly grant applies or the account is charged per audio second, so it has
+    to be the user's explicit choice; a missing setting must surface as an error
+    instead of being silently replaced by a guess.
+    """
+    text = (value or "").strip()
+    if not text:
+        raise RuntimeError(
+            f"腾讯云提供商未配置{field}：请到「设置 → API」里显式选中后重试"
+            "（系统不会自动选择默认值）"
+        )
+    return text
 
 
 def _hmac(key: bytes, msg: str) -> bytes:
@@ -86,7 +96,7 @@ def _sign_request(
         "X-TC-Action": action,
         "X-TC-Timestamp": str(timestamp),
         "X-TC-Version": VERSION,
-        "X-TC-Region": region or "ap-guangzhou",
+        "X-TC-Region": _required(region, "地域"),
     }
     return body, headers
 
@@ -181,7 +191,7 @@ def transcribe_native(
     part: Path,
     secret_id: str,
     secret_key: str,
-    region: str = "ap-guangzhou",
+    region: str = "",
     engine: str = "",
     poll_interval: float = 2.0,
     poll_timeout: float = 300.0,
@@ -200,7 +210,7 @@ def transcribe_native(
     data_b64 = base64.b64encode(raw).decode()
 
     create_payload = {
-        "EngineModelType": engine or DEFAULT_ENGINE,
+        "EngineModelType": _required(engine, "识别引擎"),
         "ChannelNum": 1,          # 16k audio must be mono
         "ResTextFormat": 3,       # split at punctuation — subtitle friendly
         "SourceType": 1,          # inline base64 (segmented 兜底 path)
@@ -216,7 +226,7 @@ def transcribe_url(
     audio_url: str,
     secret_id: str,
     secret_key: str,
-    region: str = "ap-guangzhou",
+    region: str = "",
     engine: str = "",
     poll_interval: float = 2.0,
     poll_timeout: float = 3600.0,
@@ -233,7 +243,7 @@ def transcribe_url(
     if not (audio_url or "").strip():
         raise RuntimeError("腾讯云 URL 识别需要音频下载地址")
     create_payload = {
-        "EngineModelType": engine or DEFAULT_ENGINE,
+        "EngineModelType": _required(engine, "识别引擎"),
         "ChannelNum": 1,
         "ResTextFormat": 3,
         "SourceType": 0,          # pull from Url — no size cap
@@ -245,7 +255,7 @@ def transcribe_url(
 
 
 def test_connection(
-    secret_id: str, secret_key: str, region: str = "ap-guangzhou"
+    secret_id: str, secret_key: str, region: str = ""
 ) -> tuple[bool, str]:
     """Cheap credential check.
 

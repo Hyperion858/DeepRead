@@ -507,7 +507,7 @@ def get_provider_cfg(cfg: dict[str, Any], group: str) -> dict[str, Any]:
         "secret_id": prov.get("secret_id", ""),
         "secret_key": prov.get("secret_key", ""),
         "app_id": prov.get("app_id", ""),
-        "region": prov.get("region", "ap-guangzhou"),
+        "region": prov.get("region", ""),
         "engine": prov.get("engine", ""),
     }
 
@@ -523,6 +523,13 @@ def _ensure_asr_provider_ready(cfg: dict[str, Any]) -> None:
     if kind == "tencent":
         if not (ap.get("secret_id") and ap.get("secret_key")):
             raise HTTPException(400, "转写 provider 未配置（腾讯云需 SecretId / SecretKey）")
+        # No default is substituted for these two: the engine decides whether the
+        # free monthly grant applies or the account is billed, and the region
+        # decides which endpoint is called. Missing -> tell the user, don't guess.
+        if not str(ap.get("engine") or "").strip():
+            raise HTTPException(400, "腾讯云识别引擎未配置：请到「设置 → API」里选择识别引擎")
+        if not str(ap.get("region") or "").strip():
+            raise HTTPException(400, "腾讯云地域未配置：请到「设置 → API」里选择地域")
     elif kind == "doubao":
         if not ap.get("api_key"):
             raise HTTPException(400, "转写 provider 未配置（豆包需 API Key）")
@@ -1119,18 +1126,27 @@ async def put_config(request: Request):
                     p.get("secret_id"), prev.get("secret_id", ""))
                 entry["secret_key"] = _merge_secret(
                     p.get("secret_key"), prev.get("secret_key", ""))
+                # absent = keep, "" = clear — the same contract as api_key.
+                # The old `p.get(f) or prev.get(f)` fallback resurrected a
+                # stored value, so a saved engine could never be un-set.
                 for f in ("app_id", "region", "engine"):
-                    entry[f] = p.get(f) or prev.get(f, "")
+                    if f in p:
+                        entry[f] = str(p[f] or "").strip()
+                    else:
+                        entry[f] = prev.get(f, "")
             elif kind == "doubao":
                 entry["kind"] = "doubao"
                 entry["base_url"] = ""      # endpoint is fixed in doubao_asr
                 entry["app_id"] = p.get("app_id") or prev.get("app_id", "")
             elif kind == "groq":
-                # Groq is OpenAI-compatible; keep the kind so the UI card and
-                # the default base_url survive round-trips
+                # Groq is OpenAI-compatible; keep the kind so the UI card survives
+                # round-trips. The Base URL is NOT filled in for the user — same
+                # absent=keep / ""=clear contract as the tencent fields below.
                 entry["kind"] = "groq"
-                entry["base_url"] = p.get("base_url") or prev.get("base_url") \
-                    or "https://api.groq.com/openai/v1"
+                if "base_url" in p:
+                    entry["base_url"] = str(p["base_url"] or "").strip()
+                else:
+                    entry["base_url"] = prev.get("base_url", "")
             else:
                 entry["kind"] = "openai"
             incoming.append(entry)
@@ -1284,7 +1300,9 @@ async def test_provider(request: Request):
             sk = stored.get("secret_key", "")
         if not sid or not sk:
             return {"ok": False, "detail": "请填写 SecretId 与 SecretKey"}
-        region = body.get("region") or stored.get("region") or "ap-guangzhou"
+        region = (body.get("region") or stored.get("region") or "").strip()
+        if not region:
+            return {"ok": False, "detail": "请先选择地域"}
         ok, detail = await asyncio.to_thread(tencent_asr.test_connection, sid, sk, region)
         return {"ok": ok, "count": 0, "detail": detail}
 

@@ -1825,17 +1825,20 @@ function renderSettings() {
           <input class="p-app-id" value="${esc(p.app_id || "")}" placeholder="1300000000（可选）"></div>
         <div class="form-row"><label>地域</label>
           <select class="p-region">
+            <option value=""${!p.region ? " selected" : ""}>请选择地域</option>
             ${["ap-guangzhou", "ap-shanghai", "ap-beijing", "ap-chengdu", "ap-nanjing"].map((r) =>
-              `<option value="${r}"${(p.region || "ap-guangzhou") === r ? " selected" : ""}>${r}</option>`).join("")}
+              `<option value="${r}"${p.region === r ? " selected" : ""}>${r}</option>`).join("")}
           </select></div>
         <div class="form-row"><label>识别引擎</label>
           <select class="p-engine">
+            <option value=""${!p.engine ? " selected" : ""}>请选择识别引擎</option>
             ${[
               // free tier first (the 10h/month grant only covers 基础版 engines),
               // then the 大模型版 ones which are billed per audio second.
               // Short labels on purpose: the free-quota hours are spelled out in
               // the hint below, repeating them here overflowed the narrow
-              // three-column layout.
+              // three-column layout. Nothing is preselected: the engine decides
+              // whether the free grant applies, so it must be an explicit choice.
               ["16k_zh-PY", "中英粤混合 · 基础版 · 免费"],
               ["16k_en", "英语 · 基础版 · 免费"],
               ["16k_zh", "普通话 · 基础版 · 免费"],
@@ -1844,9 +1847,9 @@ function renderSettings() {
               ["16k_en_large", "英语大模型 · 大模型版 · 收费"],
               ["16k_multi_lang", "多语种 · 大模型版 · 收费"],
             ].map(([v, label]) =>
-              `<option value="${v}"${(p.engine || "16k_zh-PY") === v ? " selected" : ""}>${label}</option>`).join("")}
+              `<option value="${v}"${p.engine === v ? " selected" : ""}>${label}</option>`).join("")}
           </select></div>
-        <div class="mp-hint">ⓘ 腾讯云录音文件识别每月赠送 10 小时免费额度，仅基础版引擎可用（16k_zh-PY / 16k_en / 16k_zh），默认使用 16k_zh-PY；大模型版按量计费、不含免费额度。切段直传走数据直传（≤3.6MB/段）；「整段 URL 识别」模式则给腾讯一个带签名的临时下载地址，无大小上限。</div>
+        <div class="mp-hint">ⓘ 每月赠送 10 小时免费额度，仅基础版引擎可用（16k_zh-PY / 16k_en / 16k_zh）；大模型版按量计费、不含免费额度。识别引擎与地域都要你自己选，没选就转写会直接报错，不会自动套用默认值。切段直传走数据直传（≤3.6MB/段）；「整段 URL 识别」模式则给腾讯一个带签名的临时下载地址，无大小上限。</div>
         ` : isDoubao ? `
         <div class="form-row"><label>API Key</label>
           <input class="p-key" type="password" value="${esc(p.api_key)}" placeholder="火山引擎 API Key（新版鉴权只填此项）"></div>
@@ -1855,7 +1858,7 @@ function renderSettings() {
         <div class="mp-hint">ⓘ 豆包录音文件识别<b>只支持整段 URL</b>：需在「转写设置」页配置公网回调域名（如 Tailscale Funnel 地址）。按音频时长计费，支持 ≤5GB / ≤5 小时文件。</div>
         ` : `
         <div class="form-row"><label>Base URL</label>
-          <input class="p-url" value="${esc(p.base_url || (isGroq ? "https://api.groq.com/openai/v1" : ""))}" placeholder="${isGroq ? "https://api.groq.com/openai/v1" : "https://.../v1"}"></div>
+          <input class="p-url" value="${esc(p.base_url || "")}" placeholder="${isGroq ? "https://api.groq.com/openai/v1" : "https://.../v1"}"></div>
         <div class="form-row"><label>API Key</label>
           <input class="p-key" type="password" value="${esc(p.api_key)}" placeholder="sk-..."></div>
         ${isGroq ? `<div class="mp-hint">ⓘ 免费档限流：20 请求/分钟、2000 请求/天、7200 音频秒/小时；单文件 ≤25MB（切段自动处理）。推荐模型 whisper-large-v3。</div>` : ""}
@@ -1885,6 +1888,8 @@ function renderSettings() {
         const p = providers[selectedProvider];
         if (p && p.kind === "tencent") {
           if (!p.secret_id || !p.secret_key) { toast("请填写 SecretId 与 SecretKey"); return; }
+          if (!p.region) { toast("请选择地域"); return; }
+          if (!p.engine) { toast("请选择识别引擎"); return; }
         } else if (p && p.kind === "doubao") {
           if (!p.api_key) { toast("请填写豆包 API Key"); return; }
         } else if (p && !p.base_url) { toast("请填写 Base URL"); return; }
@@ -1902,6 +1907,9 @@ function renderSettings() {
         if (!p) return;
         if (p.kind === "tencent") {
           if (!p.secret_id || !p.secret_key) { toast("请填写 SecretId 与 SecretKey"); return; }
+          // test_connection only signs a DescribeTaskStatus probe, so the engine
+          // is irrelevant here — the region is not: it goes into the signature.
+          if (!p.region) { toast("请选择地域"); return; }
         } else if (p.kind === "doubao") {
           if (!p.api_key) { toast("请填写豆包 API Key"); return; }
         } else if (!p.base_url) { toast("请填写 Base URL"); return; }
