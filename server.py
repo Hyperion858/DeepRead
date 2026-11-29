@@ -540,6 +540,23 @@ def mask_key(key: str) -> str:
     return key[:4] + "*" * (len(key) - 8) + key[-4:]
 
 
+def _merge_secret(incoming: Any, prev_value: str) -> str:
+    """Keep, clear or overwrite a stored secret.
+
+    None (field absent)  -> keep
+    ""                   -> clear
+    exactly the masked form we handed out -> keep (user did not edit it)
+    anything else        -> overwrite
+    """
+    if incoming is None:
+        return prev_value
+    if incoming == "":
+        return ""
+    if prev_value and incoming == mask_key(prev_value):
+        return prev_value
+    return str(incoming)
+
+
 def _masked_config(cfg: dict[str, Any]) -> dict[str, Any]:
     out = dict(cfg)
     masked_providers = []
@@ -1059,6 +1076,26 @@ def get_config():
     return _masked_config(load_config())
 
 
+# Which provider kinds a role can actually drive. chat / vision always go
+# through the OpenAI-compatible /chat/completions path (groq speaks it too, it
+# is only *documented* as an ASR provider); asr additionally supports the two
+# cloud channels that read the signed credentials and ignore the model name.
+OPENAI_COMPATIBLE_KINDS = frozenset({"openai", "groq"})
+ROLE_KINDS: dict[str, frozenset[str]] = {
+    "chat": OPENAI_COMPATIBLE_KINDS,
+    "vision": OPENAI_COMPATIBLE_KINDS,
+    "asr": OPENAI_COMPATIBLE_KINDS | {"tencent", "doubao"},
+}
+ROLE_LABEL = {"chat": "翻译与精讲", "asr": "语音转写", "vision": "画面字幕 OCR"}
+
+
+def _pick_role_provider(providers: list[dict[str, Any]], role: str) -> str:
+    """First provider in list order whose kind the role can use ("" if none)."""
+    kinds = ROLE_KINDS[role]
+    return next((p["id"] for p in providers
+                 if (p.get("kind") or "openai") in kinds), "")
+
+
 @app.put("/api/config")
 async def put_config(request: Request):
     body = await request.json()
@@ -1070,28 +1107,25 @@ async def put_config(request: Request):
             pid = p.get("id") or uuid.uuid4().hex[:8]
             kind = p.get("kind") or "openai"
             prev = stored.get(pid, {})
-            key = p.get("api_key", "")
-            # masked or empty key -> keep the stored one
-            if "*" in key or not key:
-                key = prev.get("api_key", "")
             entry: dict[str, Any] = {
                 "id": pid,
                 "name": p.get("name", "未命名"),
                 "base_url": p.get("base_url", ""),
-                "api_key": key,
+                # absent = keep, "" = clear, our own masked form = keep
+                "api_key": _merge_secret(p.get("api_key"), prev.get("api_key", "")),
             }
             # Signed-credential kinds carry dedicated fields instead of a
-            # bearer base_url; keep stored secrets when the UI sends back a
-            # masked/blank value.
+            # bearer base_url; the secrets obey the same keep/clear/overwrite
+            # rules as api_key, so a blank value really clears it.
             if kind == "tencent":
                 entry["kind"] = "tencent"
                 entry["base_url"] = ""
-                for f in ("secret_id", "app_id", "region", "engine"):
+                entry["secret_id"] = _merge_secret(
+                    p.get("secret_id"), prev.get("secret_id", ""))
+                entry["secret_key"] = _merge_secret(
+                    p.get("secret_key"), prev.get("secret_key", ""))
+                for f in ("app_id", "region", "engine"):
                     entry[f] = p.get(f) or prev.get(f, "")
-                sk = p.get("secret_key", "")
-                if "*" in sk or not sk:
-                    sk = prev.get("secret_key", "")
-                entry["secret_key"] = sk
             elif kind == "doubao":
                 entry["kind"] = "doubao"
                 entry["base_url"] = ""      # endpoint is fixed in doubao_asr
@@ -1107,10 +1141,21 @@ async def put_config(request: Request):
             incoming.append(entry)
         cfg["providers"] = incoming
         live_ids = {p["id"] for p in incoming}
-        if cfg.get("asr_provider") not in live_ids:
-            cfg["asr_provider"] = incoming[0]["id"] if incoming else ""
-        if cfg.get("chat_provider") not in live_ids:
-            cfg["chat_provider"] = incoming[-1]["id"] if incoming else ""
+        # Repair every role pick whose provider is gone — vision was never
+        # repaired before, and picking by kind (not by position) means a chat
+        # role never lands on the tencent entry that was added last.
+        for role in ("chat", "asr", "vision"):
+            key = f"{role}_provider"
+            requested = body.get(key) if key in body else (cfg.get(key) or "")
+            if requested in live_ids:
+                cfg[key] = requested
+                continue
+            if key in body and requested:
+                # the caller just named a provider that is not in the list it
+                # is sending: make it pick again instead of silently guessing
+                raise HTTPException(
+                    400, f"「{ROLE_LABEL[role]}」所选提供商已不存在，请重新选择")
+            cfg[key] = _pick_role_provider(incoming, role)
     for k in ("asr_provider", "chat_provider", "vision_provider", "asr_model", "chat_model", "vision_model",
               "chat_models", "asr_models", "vision_models", "global_models",
               "asr_mode", "public_base_url",
@@ -1121,14 +1166,43 @@ async def put_config(request: Request):
               "backup_enabled", "backup_time", "backup_keep", "backup_include_media"):
         if k in body:
             cfg[k] = body[k]
+    # A chat / vision pick must be an OpenAI-compatible provider: a tencent or
+    # doubao entry has no base_url, so every call would fail at request time.
+    providers_now = cfg.get("providers") or []
+    for role in ("chat", "vision"):
+        key = f"{role}_provider"
+        pid = cfg.get(key) or ""
+        prov = next((p for p in providers_now if p.get("id") == pid), None)
+        if not prov or (prov.get("kind") or "openai") in OPENAI_COMPATIBLE_KINDS:
+            continue
+        if key in body:                     # submitted deliberately -> refuse
+            raise HTTPException(
+                400,
+                f"「{ROLE_LABEL[role]}」不能选用腾讯云/豆包这类语音识别提供商，"
+                "请改选 OpenAI 兼容的 API")
+        repaired = _pick_role_provider(providers_now, role)   # stale data: fix it
+        cfg[key] = repaired
+        log_event("action", f"「{ROLE_LABEL[role]}」的提供商不可用，已自动改选",
+                  detail=f"{pid} -> {repaired or '(空)'}", level="warn")
     # keep "the first selected model" and the single-model field in sync so
     # every pipeline path (multi or single) sees the same primary
     for role in ("chat", "asr", "vision"):
-        picks = [m for m in (cfg.get(f"{role}_models") or []) if m]
-        if role in body:
-            picks = [m for m in (body.get(f"{role}_models") or []) if m]
-        if picks:
-            cfg[f"{role}_model"] = picks[0]
+        list_key, single_key = f"{role}_models", f"{role}_model"
+        if isinstance(body.get(list_key), list):
+            picks = [m for m in body[list_key] if m]
+        else:
+            picks = [m for m in (cfg.get(list_key) or []) if m]
+            single = body.get(single_key)
+            if single and single not in picks:
+                picks.insert(0, single)     # 只给单模型的调用方：主模型进第一位
+        # only prune against the pool when we actually know the pool; an empty
+        # pool means "never fetched", not "nothing allowed"
+        pid = cfg.get(f"{role}_provider") or ""
+        pool = (cfg.get("global_models") or {}).get(pid) or []
+        if pool:
+            picks = [m for m in picks if m in pool]
+        cfg[list_key] = picks
+        cfg[single_key] = picks[0] if picks else ""
     save_config(cfg)
     changed = [k for k in body if k in DEFAULT_CONFIG]
     log_event("action", "修改模型/系统配置", detail="字段: " + ", ".join(changed[:10]))
