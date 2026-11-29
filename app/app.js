@@ -2323,6 +2323,19 @@ function renderTranscribeSettings() {
               <div class="fbox-desc">每帧图片识别并发（3-8）</div>
             </div>
             <div class="fbox">
+              <div class="fbox-label">抽帧方式（影响生成速度）</div>
+              <select id="cfg-ocr-extract-mode" class="fbox-ctl">
+                <option value="single_pass">单遍解码出帧（最快 · 默认）</option>
+                <option value="seek">逐帧精确 seek（旧方式 · 慢）</option>
+              </select>
+              <div class="fbox-desc">单遍解码：完整过一遍视频、在每个采样点精确出帧，N1 上 12 分钟竖屏视频约 3-5 分钟。逐帧 seek：每个采样点单独起 ffmpeg、从关键帧逐帧解码到目标点，同样的视频可能要 30 分钟以上。单遍失败会自动回退逐帧 seek。</div>
+            </div>
+            <div class="fbox">
+              <div class="fbox-label">抽帧解码线程数</div>
+              <input type="number" id="cfg-ocr-extract-threads" class="fbox-ctl" min="1" max="8">
+              <div class="fbox-desc">ffmpeg 单进程解码线程数，N1 四核建议 4（单遍模式跑满全部核心）。逐帧 seek 模式下 4 个并发进程会互相争抢，建议改 2。</div>
+            </div>
+            <div class="fbox">
               <div class="fbox-label">字幕区域</div>
               <div class="fbox-desc">自动识别：生成课程时按画面像素定位字幕条（字幕偏上、双语两行、无字幕都能适配），无需手动设置。定位失败时回退到画面底部 30%。</div>
             </div>
@@ -2411,6 +2424,8 @@ function renderTranscribeSettings() {
     return {
       ...roleBody("vision"),                                   // may stay empty -> chat fallback
       ocr_workers: numOf("cfg-ocr-workers", 6),
+      ocr_extract_mode: document.getElementById("cfg-ocr-extract-mode")?.value || "single_pass",
+      ocr_extract_threads: numOf("cfg-ocr-extract-threads", 4),
     };
   }
   function chatSectionBody() {
@@ -2853,6 +2868,9 @@ function renderTranscribeSettings() {
       rolePicked[r.key] = [...models];
     });
     document.getElementById("cfg-ocr-workers").value = cfgCache.ocr_workers || 6;
+    document.getElementById("cfg-ocr-extract-mode").value =
+      cfgCache.ocr_extract_mode === "seek" ? "seek" : "single_pass";
+    document.getElementById("cfg-ocr-extract-threads").value = cfgCache.ocr_extract_threads || 4;
     document.getElementById("cfg-asr-workers").value = cfgCache.asr_workers || 4;
     document.getElementById("cfg-tr-workers").value = cfgCache.translate_workers || 3;
     document.getElementById("tr-public-url").value = cfgCache.public_base_url || "";

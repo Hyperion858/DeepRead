@@ -509,13 +509,171 @@ def _stride(items: list[float], n: int) -> list[float]:
     return [items[round(i * step)] for i in range(n)]
 
 
+def probe_fps(media_path: Path) -> float:
+    """Average frame rate of the first video stream; 0.0 when unprobeable."""
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=avg_frame_rate",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(media_path)],
+            capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return 0.0
+    lines = r.stdout.decode(errors="replace").strip().splitlines()
+    if not lines or "/" not in lines[0]:
+        return 0.0
+    num, _, den = lines[0].strip().partition("/")
+    try:
+        n, d = float(num), float(den) or 1.0
+        return n / d if n > 0 else 0.0
+    except ValueError:
+        return 0.0
+
+
+def _extract_frames_single_pass(
+    media_path: Path,
+    frames_dir: Path,
+    sample_times: list[float],
+    band: tuple[float, float] | None,
+    progress_cb: Callable[[float, str], None] | None,
+    should_cancel: Callable[[], bool] | None,
+    threads: int,
+) -> list[Path] | None:
+    """ONE ffmpeg decode pass emits a frame at every sample point.
+
+    Per-sample seeks each decode forward from the preceding keyframe (the
+    observed source has a ~7 s GOP): 254 seeks ≈ 30 min on the N1's four
+    A53 cores, because every seek re-decodes up to a GOP and the 4 concurrent
+    ffmpeg processes fight each other's threads. One full pass decodes fewer
+    frames in total than all those partial GOPs, keeps one warm decoder on
+    every core, and lands on the exact requested frame — no precision loss.
+
+    Returns the frames named by SAMPLE index (f<i>.jpg ↔ sample_times[i]) on
+    success, or None when this path is unavailable or failed — the caller then
+    falls back to the per-seek path instead of failing the course.
+    """
+    fps = probe_fps(media_path)
+    if fps <= 0:
+        return None
+    duration = probe_duration(media_path) or 0.0
+    # a sample time past EOF would wait for a frame that never comes
+    cap = int(duration * fps) - 1 if duration > 0 else 10**9
+    # sample index -> frame number; two samples rounding onto one frame keep
+    # the earlier index (same picture 33 ms apart, one OCR is enough)
+    pairs: dict[int, int] = {}
+    for i, t in enumerate(sample_times):
+        pairs.setdefault(min(max(round(t * fps), 0), max(cap, 0)), i)
+    ks = sorted(pairs)
+    if not ks:
+        return None
+    # filtergraph commas must be escaped — select's arg is one expression
+    expr = "+".join(f"eq(n\\,{k})" for k in ks)
+    vf = (f"{_band_filter(band)},"
+          f"scale={FRAME_MAX_WIDTH}:{FRAME_MAX_WIDTH}:force_original_aspect_ratio=decrease,"
+          f"select={expr}")
+    out_pattern = frames_dir / "o%06d.jpg"
+    cmd = ["ffmpeg", "-y", "-v", "error", "-nostdin",
+           "-i", str(media_path),
+           "-vf", vf, "-fps_mode", "passthrough", "-frames:v", str(len(ks)),
+           "-q:v", "2", "-threads", str(max(1, threads)),
+           str(out_pattern),
+           "-progress", "pipe:1", "-nostats"]
+    started = _time_module.monotonic()
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+    except OSError:
+        return None
+    err_tail: list[bytes] = []
+
+    def _drain_stderr() -> None:
+        try:
+            for chunk in iter(lambda: proc.stderr.read(4096), b""):
+                err_tail.append(chunk)
+                del err_tail[:-8]        # keep only the tail for the report
+        except Exception:  # noqa: BLE001 — reader must never wedge the pipe
+            pass
+
+    threading.Thread(target=_drain_stderr, daemon=True).start()
+    cancelled = False
+    try:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            # -progress emits `out_time_us=...`; map it onto the same
+            # 0.30→0.57 window the seek path uses so the bar stays monotonic
+            if raw.startswith(b"out_time_us="):
+                try:
+                    us = int(raw.split(b"=", 1)[1].strip())
+                except ValueError:
+                    continue
+                if duration > 0 and progress_cb:
+                    frac = max(0.0, min(1.0, us / 1e6 / duration))
+                    progress_cb(0.30 + 0.27 * frac,
+                                f"单遍抽帧中… {frac * 100:.0f}%（解码线程 {max(1, threads)}）")
+            if should_cancel and should_cancel():
+                cancelled = True
+                proc.terminate()
+                raise PipelineCancelled
+        rc = proc.wait(timeout=60)
+    except PipelineCancelled:
+        proc.kill()
+        raise
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return None
+    finally:
+        try:
+            if proc.stderr:
+                proc.stderr.close()
+            if proc.stdout:
+                proc.stdout.close()
+        except Exception:  # noqa: BLE001
+            pass
+        # partial output must never survive as "frames"
+        if cancelled or rc != 0:
+            for stale in frames_dir.glob("o*.jpg"):
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
+    if rc != 0:
+        if progress_cb:
+            tail = b"".join(err_tail).decode(errors="replace")[-300:]
+            progress_cb(0.30, f"单遍抽帧失败，回退逐帧 seek（ffmpeg: {tail or '无输出'}）")
+        return None
+    produced = sorted(frames_dir.glob("o*.jpg"))
+    if len(produced) != len(ks):
+        for stale in produced:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        if progress_cb:
+            progress_cb(0.30, f"单遍抽帧产出 {len(produced)}/{len(ks)} 帧，回退逐帧 seek")
+        return None
+    # ordinal -> sample index: select emits the listed frames in decode order,
+    # so produced[j] is ks[j]; rename to the f<sample_index> naming the OCR
+    # step maps timestamps with
+    out: list[Path] = []
+    for j, frame in enumerate(produced):
+        target = frames_dir / f"f{pairs[ks[j]]:06d}.jpg"
+        frame.replace(target)
+        out.append(target)
+    if progress_cb:
+        progress_cb(0.57, f"抽取 {len(out)} 帧（单遍解码 · "
+                          f"{int(_time_module.monotonic() - started)}s）")
+    return out
+
+
 def extract_frames(media_path: Path, workdir: Path,
                    interval: float = SAMPLE_INTERVAL,
                    progress_cb: Callable[[float, str], None] | None = None,
                    should_cancel: Callable[[], bool] | None = None,
                    speech_spans: list[dict[str, Any]] | None = None,
                    band: tuple[float, float] | None = None,
-                   sample_times: list[float] | None = None) -> list[Path]:
+                   sample_times: list[float] | None = None,
+                   mode: str = "seek",
+                   threads: int = 2) -> list[Path]:
     """Extract caption-band frames as jpgs, one ffmpeg seek per sample time.
 
     ``sample_times`` comes from plan_sample_times_v2 (scene-aware) when the
@@ -532,15 +690,24 @@ def extract_frames(media_path: Path, workdir: Path,
     frames_dir.mkdir(parents=True, exist_ok=True)
     # Frames left over from an earlier run would both inflate the live count
     # (it looked stuck at "380 帧") and be OCR'd if this run failed early.
-    for stale in frames_dir.glob("f*.jpg"):
-        try:
-            stale.unlink()
-        except OSError:
-            pass
+    for pattern in ("f*.jpg", "o*.jpg"):     # o*.jpg: unfinished single-pass run
+        for stale in frames_dir.glob(pattern):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
     if not sample_times:
         duration = probe_duration(media_path)
         sample_times = _fallback_sample_times(duration or 0.0, interval, speech_spans)
     expected = max(1, len(sample_times))
+    # single-pass mode (default from config): one warm decoder, exact frames,
+    # no per-seek GOP re-decode. None = unavailable/failed → seek fallback.
+    if mode == "single_pass":
+        frames = _extract_frames_single_pass(
+            media_path, frames_dir, sample_times, band,
+            progress_cb, should_cancel, threads)
+        if frames is not None:
+            return frames
     # Cap the strip at 1600px wide and never upscale: the crop already threw
     # away everything that is not the caption band, so the whole width budget
     # goes to the glyphs. At 960 (the old value) a 40px caption stroke arrived
@@ -558,7 +725,8 @@ def extract_frames(media_path: Path, workdir: Path,
         try:
             r = subprocess.run(
                 ["ffmpeg", "-y", "-ss", f"{t:.3f}", "-i", str(media_path),
-                 "-frames:v", "1", "-vf", vf, "-q:v", "2", str(out)],
+                 "-frames:v", "1", "-vf", vf, "-q:v", "2",
+                 "-threads", str(max(1, threads)), str(out)],
                 capture_output=True, timeout=120)
         except subprocess.TimeoutExpired:
             return -1
@@ -911,12 +1079,17 @@ def _extract_ocr_subtitles_inner(
     sample_times = plan_sample_times_v2(
         duration or 0.0, interval, speech_spans, change_times,
         max_frames=max_frames, min_change_gap=min_change_gap)
+    # 抽帧方式与线程数来自配置（DEFAULT_CONFIG 兜底为最快档，用户指定）
+    _mode = (cfg.get("ocr_extract_mode") or "single_pass").strip()
+    _threads = max(1, min(8, int(cfg.get("ocr_extract_threads") or 4)))
     frames = extract_frames(media_path, course_dir,
                             interval=interval, progress_cb=progress_cb,
                             should_cancel=should_cancel,
                             speech_spans=speech_spans,
                             band=band,
-                            sample_times=sample_times)
+                            sample_times=sample_times,
+                            mode=_mode,
+                            threads=_threads)
     if not frames:
         return []
 

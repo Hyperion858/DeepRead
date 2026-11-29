@@ -412,6 +412,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "ocr_scene_threshold": 0.12,  # ffmpeg scene 变化检测阈值（0~1，越小越敏感）
     "ocr_max_frames": 80,         # 单次任务最多识别的帧数
     "ocr_min_change_gap": 0.8,    # 相邻字幕变化点最小间隔（秒），更近的变化被合并
+    # OCR 抽帧方式（默认取最快档，用户 2026-11-29 明确指定）：
+    #   single_pass = 完整解码一遍、在每个采样点精确出帧。总解码量比逐帧 seek
+    #                 还少（逐帧 seek 每次都要从关键帧解到目标点），且单进程
+    #                 跑满多核；N1 实测 12:40 竖屏视频从 30+ 分钟降到约 5 分钟。
+    #   seek        = 旧方式：每个采样点单独起 ffmpeg 精确 seek，保留为回退。
+    "ocr_extract_mode": "single_pass",
+    "ocr_extract_threads": 4,     # 抽帧 ffmpeg 单进程解码线程数（N1 四核，4=跑满）
     # 中间产物缓存（B5）：ASR/OCR 结果按媒体内容哈希落盘复用
     "cache_enabled": False,
     # 公网回调域名（如 Tailscale Funnel 地址）— filetrans 模式下厂商从这里
@@ -1351,11 +1358,20 @@ async def put_config(request: Request):
                 raise HTTPException(
                     400, f"「{ROLE_LABEL[role]}」所选提供商已不存在，请重新选择")
             cfg[key] = _pick_role_provider(incoming, role)
+    # OCR 抽帧配置：值不合法就点名拒绝，绝不静默改成默认
+    if "ocr_extract_mode" in body and body["ocr_extract_mode"] not in ("single_pass", "seek"):
+        raise HTTPException(400, "抽帧方式只能是 单遍解码出帧（single_pass）或 逐帧 seek（seek）")
+    if "ocr_extract_threads" in body:
+        try:
+            body["ocr_extract_threads"] = max(1, min(8, int(body["ocr_extract_threads"])))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "抽帧解码线程数必须是 1-8 的整数")
     for k in ("asr_provider", "chat_provider", "vision_provider", "asr_model", "chat_model", "vision_model",
               "chat_models", "asr_models", "vision_models", "global_models",
               "asr_mode", "public_base_url",
               "ocr_workers", "ocr_interval", "asr_workers", "translate_workers",
               "ocr_scene_threshold", "ocr_max_frames", "ocr_min_change_gap",
+              "ocr_extract_mode", "ocr_extract_threads",
               "cache_enabled",
               "backup_enabled", "backup_time", "backup_keep", "backup_include_media"):
         if k in body:
