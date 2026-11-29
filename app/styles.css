@@ -87,7 +87,7 @@ input, select {
   border-radius: var(--radius-sm); background: #fff; color: var(--ink); width: 100%;
 }
 input:focus, select:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
-input[type="checkbox"] { width: auto; accent-color: var(--accent); }
+input[type="checkbox"], input[type="radio"] { width: auto; padding: 0; border: none; background: none; accent-color: var(--accent); }
 textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); border-radius: var(--radius-sm); width: 100%; }
 
 /* ---------------- home ---------------- */
