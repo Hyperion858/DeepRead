@@ -1211,6 +1211,27 @@ def transcribe(
     asr_mode = str(cfg.get("asr_mode") or "segmented").strip().lower()
     whole_file = (mode == "doubao") or (mode == "tencent" and asr_mode == "filetrans")
 
+    # B5 result cache: the whole ASR pass is keyed on media content +
+    # provider/model/mode; a re-generate with unchanged settings skips it.
+    cache_key = None
+    if cfg.get("cache_enabled", True):
+        try:
+            from pipeline import cache as cache_mod
+            cache_key = cache_mod.make_key(media_path, {
+                "kind": "asr", "mode": mode, "model": model,
+                "asr_mode": asr_mode, "engine": prov.get("engine", ""),
+                "base_url": base_url,
+            })
+            hit = cache_mod.load("asr", cache_key,
+                                 duration=probe_duration(media_path))
+            if hit is not None:
+                if progress_cb:
+                    progress_cb(1.0, f"转写缓存命中，{len(hit)} 段")
+                _log_asr_call(cfg, model, mode, asr_mode, len(hit), cached=True)
+                return [dict(s) for s in hit]
+        except Exception:  # noqa: BLE001 — cache must never break ASR
+            cache_key = None
+
     if whole_file:
         if not audio_url:
             if mode == "doubao":
@@ -1225,7 +1246,11 @@ def transcribe(
             try:
                 segs = _transcribe_whole_file(
                     prov, model, media_path, audio_url, progress_cb, should_cancel)
-                return _finalize_segments(segs, probe_duration(media_path), progress_cb)
+                whole_dur = probe_duration(media_path)
+                final = _finalize_segments(segs, whole_dur, progress_cb)
+                _cache_store_asr(cfg, cache_key, final, whole_dur, base_url, model)
+                _log_asr_call(cfg, model, mode, asr_mode, len(final))
+                return final
             except PipelineCancelled:
                 raise
             except Exception as exc:  # noqa: BLE001 — degrade, never half-fail
@@ -1278,6 +1303,14 @@ def transcribe(
             r = _run(["ffmpeg", "-y", "-i", str(part), "-b:a", "48k", str(mp3)], timeout=300)
             mp3_parts.append(mp3 if (r.returncode == 0 and mp3.exists()) else part)
         parts = mp3_parts
+
+    # T35: full.wav is consumed — split_audio + silence detection + the mp3
+    # conversion all read it, nothing downstream does. 300+ MB of wav per
+    # course used to survive until the end-of-run cleanup.
+    try:
+        wav.unlink(missing_ok=True)
+    except OSError:
+        pass
 
     all_segments: list[dict[str, Any]] = []
 
@@ -1357,7 +1390,15 @@ def transcribe(
             bad = set(viol)
             segs = [s for j, s in enumerate(segs) if j not in bad]
         # offset invariant: this is the ONLY relative -> absolute conversion
-        return shift_to_wall(segs, offset)
+        result = shift_to_wall(segs, offset)
+        # T35: the part is consumed — delete it immediately so N parts don't
+        # pile up for the whole run (a failed part is re-derived from
+        # media.mp4 on the next regenerate anyway)
+        try:
+            Path(parts[i]).unlink(missing_ok=True)
+        except OSError:
+            pass
+        return result
 
     done = 0
     with _futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
@@ -1373,5 +1414,34 @@ def transcribe(
             if progress_cb:
                 progress_cb(done / len(parts), f"转写分段 {done}/{len(parts)}…")
 
-    duration = probe_duration(wav)
-    return _finalize_segments(all_segments, duration, progress_cb)
+    # T35: reuse the duration probed before full.wav was deleted — a re-probe
+    # would return 0 (the file is gone) and zero out every subtitle time.
+    final = _finalize_segments(all_segments, duration, progress_cb)
+    _cache_store_asr(cfg, cache_key, final, duration, base_url, model)
+    _log_asr_call(cfg, model, mode, asr_mode, len(final))
+    return final
+
+
+def _cache_store_asr(cfg: dict[str, Any], cache_key: str | None,
+                     payload: list[dict[str, Any]], duration: float,
+                     provider: str, model: str) -> None:
+    """Best-effort B5 cache write for the finished ASR segments."""
+    if not cache_key:
+        return
+    try:
+        from pipeline import cache as cache_mod
+        cache_mod.store("asr", cache_key, payload, duration=duration or 0.0,
+                        provider=provider, model=model)
+    except Exception:  # noqa: BLE001 — cache must never break ASR
+        pass
+
+
+def _log_asr_call(cfg: dict[str, Any], model: str, mode: str,
+                  asr_mode: str, count: int, cached: bool = False) -> None:
+    """T36: append one API-call summary record for the course log detail."""
+    log_list = cfg.get("_call_log")
+    if isinstance(log_list, list):
+        log_list.append({
+            "stage": "asr", "model": model, "provider": mode,
+            "asr_mode": asr_mode, "segments": count, "cached": cached,
+        })

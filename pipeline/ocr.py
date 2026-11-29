@@ -12,8 +12,8 @@ from __future__ import annotations
 import base64
 import json
 import re
+import shutil
 import subprocess
-import tempfile
 import time as _time_module
 from pathlib import Path
 from typing import Any, Callable
@@ -24,6 +24,12 @@ from pipeline.transcribe import PipelineCancelled, detect_lang, probe_duration
 
 SAMPLE_INTERVAL = 2.0   # seconds between sampled frames
 OCR_PREFIX = "OCR"
+
+# scene-detection defaults (overridable via cfg: ocr_scene_threshold etc.)
+SCENE_THRESHOLD = 0.12      # caption band change sensitivity (0.4 is ffmpeg's
+                            # default full-frame scene cut — captions need far less)
+MAX_FRAMES = 80             # hard cap on OCR vision calls per course
+MIN_CHANGE_GAP = 0.8        # scene changes closer than this are one caption event
 
 
 def _vision_provider(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -43,12 +49,53 @@ def _vision_provider(cfg: dict[str, Any]) -> dict[str, Any]:
             "model": model}
 
 
-def plan_sample_times(duration: float, interval: float,
-                      speech_spans: list[dict[str, Any]] | None) -> list[float]:
-    """ASR-guided sample times: one probe per spoken sentence (captions burn
-    while people speak, so a frame inside each sentence catches its caption)
-    plus a dense sweep of silent stretches (captions with no speech). Falls
-    back to a uniform interval grid when there is no transcript."""
+def detect_caption_changes(
+    media_path: Path,
+    workdir: Path,
+    threshold: float = SCENE_THRESHOLD,
+    crop: float = 0.22,
+    progress_cb: Callable[[float, str], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> list[float]:
+    """Detect caption-band scene changes with ONE ffmpeg pass.
+
+    Crops the bottom caption strip and asks ffmpeg's scene detector when it
+    changes — each hit is a caption appearing/switching/leaving. This turns
+    sampling from a blind fixed grid into "probe every stable stretch's
+    midpoint": the same caption coverage with a fraction of the vision calls.
+
+    Returns change times in seconds (sorted). Any failure (no ffmpeg, broken
+    stream, user cancel) yields [] and the caller falls back to the legacy
+    sampler — scene detection is an optimization, never a hard dependency.
+    """
+    crop = max(0.05, min(float(crop or 0.22), 0.5))
+    vf = (f"crop=iw:ih*{crop:.3f}:0:ih*{1 - crop:.3f},scale=320:-2,"
+          f"select='gt(scene,{max(0.01, min(threshold, 0.9)):.2f})',showinfo")
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-i", str(media_path), "-vf", vf, "-f", "null", "-"],
+            capture_output=True, timeout=1800,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if r.returncode != 0:
+        return []
+    if should_cancel and should_cancel():
+        raise PipelineCancelled
+    # showinfo prints one line per selected frame: "... pts_time:12.345 ..."
+    times: list[float] = []
+    for m in re.finditer(r"pts_time:(\d+(?:\.\d+)?)", r.stderr.decode(errors="replace")):
+        t = float(m.group(1))
+        if t >= 0:
+            times.append(t)
+    return sorted(set(times))
+
+
+def _fallback_sample_times(duration: float, interval: float,
+                           speech_spans: list[dict[str, Any]] | None) -> list[float]:
+    """Legacy sampler (used when scene detection produced nothing): one probe
+    per spoken sentence plus a dense sweep of silent stretches, or a uniform
+    interval grid when there is no transcript."""
     if not speech_spans:
         n = max(1, round(duration / interval))
         return [round((i + 0.5) * interval, 2) for i in range(n)]
@@ -75,18 +122,73 @@ def plan_sample_times(duration: float, interval: float,
     return sorted(set(times))
 
 
+def plan_sample_times_v2(
+    duration: float,
+    interval: float,
+    speech_spans: list[dict[str, Any]] | None,
+    change_times: list[float] | None,
+    max_frames: int = MAX_FRAMES,
+    min_change_gap: float = MIN_CHANGE_GAP,
+) -> list[float]:
+    """Scene-aware sampler: stable-stretch midpoints ∪ per-sentence probes.
+
+    change_times partition the timeline into caption-stable stretches; the
+    midpoint of each stretch is where a burned caption is guaranteed steady.
+    ASR sentence midpoints are kept as extra anchors (captions burn while
+    people speak — a probe inside every sentence catches its caption even
+    when the scene detector missed a slow fade). Merged, deduped, and capped
+    at max_frames (ASR anchors survive the cap first: they carry the
+    cross-check duty; the rest fills chronologically).
+
+    Falls back to _fallback_sample_times when scene detection returned
+    nothing (no ffmpeg, silent failure) or nothing at all was sampled.
+    """
+    if not change_times:
+        return _fallback_sample_times(duration, interval, speech_spans)
+    # merge scene changes closer than min_change_gap (fade-in/out flapping
+    # fires several cuts for ONE caption event)
+    merged: list[float] = []
+    for t in sorted(change_times):
+        if 0 < t < duration:
+            if merged and t - merged[-1] < min_change_gap:
+                continue
+            merged.append(t)
+    boundaries = [0.0] + merged + [duration]
+    # stable-stretch midpoints (skip slivers — no caption settles in <0.4 s)
+    stable = [round((a + b) / 2, 2)
+              for a, b in zip(boundaries, boundaries[1:]) if b - a >= 0.4]
+    # per-sentence probes
+    asr_times: list[float] = []
+    for s in speech_spans or []:
+        mid = (s["start"] + s["end"]) / 2
+        if 0 <= mid < duration:
+            asr_times.append(round(mid, 2))
+    probes = sorted(set(asr_times) | set(stable))
+    if not probes:
+        return _fallback_sample_times(duration, interval, speech_spans)
+    if len(probes) <= max_frames:
+        return probes
+    # over budget: keep every ASR anchor, fill the rest chronologically
+    keep = set(asr_times)
+    quota = max(0, max_frames - len(keep))
+    fill = [t for t in probes if t not in keep][:quota]
+    return sorted(keep | set(fill))[:max_frames]
+
+
 def extract_frames(media_path: Path, workdir: Path,
                    interval: float = SAMPLE_INTERVAL,
                    progress_cb: Callable[[float, str], None] | None = None,
                    should_cancel: Callable[[], bool] | None = None,
                    speech_spans: list[dict[str, Any]] | None = None,
-                   crop: float = 0.22) -> list[Path]:
-    """Extract bottom-crop frames as jpgs at a fixed interval.
+                   crop: float = 0.22,
+                   sample_times: list[float] | None = None) -> list[Path]:
+    """Extract bottom-crop frames as jpgs, one ffmpeg seek per sample time.
 
-    One ffmpeg seek per sample: decode starts at the keyframe before the
+    ``sample_times`` comes from plan_sample_times_v2 (scene-aware) when the
+    caller already planned; when omitted the legacy ASR-guided sampler is
+    used. One seek per sample: decode starts at the keyframe before the
     sample time and runs forward (~one GOP), instead of decoding the whole
-    30fps stream in a single pass. Output frames are identical to the
-    sequential filter-chain version; on low-power ARM boxes this cuts a
+    30fps stream in a single pass. On low-power ARM boxes this cuts a
     760s video's extraction from minutes to well under one minute.
     """
     frames_dir = workdir / "ocr_frames"
@@ -98,8 +200,9 @@ def extract_frames(media_path: Path, workdir: Path,
             stale.unlink()
         except OSError:
             pass
-    duration = probe_duration(media_path)
-    sample_times = plan_sample_times(duration or 0.0, interval, speech_spans)
+    if not sample_times:
+        duration = probe_duration(media_path)
+        sample_times = _fallback_sample_times(duration or 0.0, interval, speech_spans)
     expected = max(1, len(sample_times))
     # crop bottom 22% of the frame, full width — where douyin burns subtitles.
     import concurrent.futures as _futures
@@ -187,13 +290,40 @@ def _norm(s: str) -> str:
 
 
 def merge_cues(frame_texts: list[tuple[float, str]], interval: float,
-               min_chars: int = 1) -> list[dict[str, Any]]:
+               min_chars: int = 1,
+               change_times: list[float] | None = None) -> list[dict[str, Any]]:
     """Merge consecutive identical/overlapping captions into timed cues.
 
     frame_texts: [(t_seconds, text)] ordered by time. A caption that starts at
-    frame k truly starts somewhere in (t_{k-1}, t_k]; we approximate the start
-    at t_k - interval/2 and end at t_next_change + interval/2.
+    frame k truly starts somewhere in (t_{k-1}, t_k]. With ``change_times``
+    (real scene-change times from detect_caption_changes) the boundary snaps
+    to the actual change near the frame; without them the half-interval
+    approximation is used (start at t_k - interval/2, end at
+    t_next_change + interval/2).
     """
+    changes = sorted(set(change_times or []))
+
+    def _snap_start(t: float) -> float:
+        """Latest caption change within one frame-gap before the sample."""
+        prev = None
+        for c in changes:
+            if c <= t + 1e-6:
+                prev = c
+            else:
+                break
+        if prev is not None and t - prev <= interval + 0.5:
+            return max(0.0, prev)
+        return max(0.0, t - interval / 2)
+
+    def _snap_end(t: float) -> float:
+        """First caption change after the last sighting."""
+        for c in changes:
+            if c > t:
+                if c - t <= interval + 0.5:
+                    return c
+                break
+        return t + interval
+
     cues: list[dict[str, Any]] = []
     cur_text, cur_start, last_seen = None, None, None
     for t, text in frame_texts:
@@ -214,21 +344,18 @@ def merge_cues(frame_texts: list[tuple[float, str]], interval: float,
             last_seen = t
             continue
         if cur_text is not None and _norm(cur_text):
-            cues.append({
-                "start": max(0.0, cur_start - interval / 2),
-                "end": last_seen + interval,
-                "text": cur_text,
-                "lang": detect_lang(cur_text),
-            })
+            cues.append(_mk_cue(cur_text, _snap_start(cur_start), _snap_end(last_seen)))
         cur_text, cur_start, last_seen = (text if norm else None), t, t
     if cur_text is not None and _norm(cur_text):
-        cues.append({
-            "start": max(0.0, cur_start - interval / 2),
-            "end": last_seen + interval,
-            "text": cur_text,
-            "lang": detect_lang(cur_text),
-        })
+        cues.append(_mk_cue(cur_text, _snap_start(cur_start), _snap_end(last_seen)))
     return [c for c in cues if len(_norm(c["text"])) >= min_chars]
+
+
+def _mk_cue(text: str, start: float, end: float) -> dict[str, Any]:
+    """One timed cue; guarantees start < end after boundary snapping."""
+    if end <= start:
+        end = start + 0.2
+    return {"start": start, "end": end, "text": text, "lang": detect_lang(text)}
 
 
 def merge_fragments(cues: list[dict[str, Any]], min_len: int = 14) -> list[dict[str, Any]]:
@@ -293,22 +420,84 @@ def extract_ocr_subtitles(
     interval: float = SAMPLE_INTERVAL,
     speech_spans: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Full OCR subtitle channel. Returns [{start,end,text,lang,source='ocr'}].
+    """Full OCR subtitle channel. Returns [{start,end,text,lang,source='OCR'}].
 
-    Sampling is ASR-guided when a transcript is available: one probe per
-    spoken sentence plus a dense sweep of silent stretches (see
-    plan_sample_times). Falls back to a uniform grid otherwise.
+    Sampling is scene-aware when ffmpeg scene detection succeeds (probe the
+    midpoint of every caption-stable stretch plus one probe per spoken
+    sentence, capped at ocr_max_frames); falls back to the ASR-guided grid
+    otherwise. The frames directory is ALWAYS removed at the end — recognized
+    text persists in the returned cues, so the jpgs are pure intermediates.
     """
     prov = _vision_provider(cfg)
     if not prov["base_url"] or not prov["model"]:
         return []
+    frames_dir = course_dir / "ocr_frames"
+    try:
+        return _extract_ocr_subtitles_inner(
+            media_path, course_dir, cfg, prov, frames_dir,
+            progress_cb, should_cancel, workers, interval, speech_spans,
+        )
+    finally:
+        shutil.rmtree(frames_dir, ignore_errors=True)
+
+
+def _extract_ocr_subtitles_inner(
+    media_path: Path,
+    course_dir: Path,
+    cfg: dict[str, Any],
+    prov: dict[str, Any],
+    frames_dir: Path,
+    progress_cb: Callable[[float, str], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    workers: int = 6,
+    interval: float = SAMPLE_INTERVAL,
+    speech_spans: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     duration = probe_duration(media_path)
-    sample_times = plan_sample_times(duration or 0.0, interval, speech_spans)
+    crop = float(cfg.get("ocr_bottom_crop") or 0.22)
+    # B5 result cache: the whole vision pass is keyed on media content +
+    # provider/model/sampling params; a re-generate with unchanged settings
+    # skips every vision call.
+    cache_key = None
+    if cfg.get("cache_enabled", True):
+        try:
+            from pipeline import cache as cache_mod
+            cache_key = cache_mod.make_key(media_path, {
+                "kind": "ocr", "provider": prov.get("base_url", ""),
+                "model": prov.get("model", ""), "crop": crop,
+                "interval": interval,
+                "threshold": float(cfg.get("ocr_scene_threshold") or 0.12),
+            })
+            hit = cache_mod.load("ocr", cache_key, duration=duration or 0.0)
+            if hit is not None:
+                if progress_cb:
+                    progress_cb(1.0, f"OCR 缓存命中，{len(hit)} 条字幕")
+                return [dict(c) for c in hit]
+        except Exception:  # noqa: BLE001 — cache must never break OCR
+            cache_key = None
+
+    # scene detection: caption-band changes in ONE ffmpeg pass
+    scene_threshold = float(cfg.get("ocr_scene_threshold") or 0.12)
+    max_frames = max(10, int(cfg.get("ocr_max_frames") or MAX_FRAMES))
+    min_change_gap = float(cfg.get("ocr_min_change_gap") or MIN_CHANGE_GAP)
+    change_times: list[float] = []
+    try:
+        change_times = detect_caption_changes(
+            media_path, course_dir, threshold=scene_threshold, crop=crop,
+            progress_cb=progress_cb, should_cancel=should_cancel)
+    except PipelineCancelled:
+        raise
+    except Exception:  # noqa: BLE001 — scene detection is best-effort
+        change_times = []
+    sample_times = plan_sample_times_v2(
+        duration or 0.0, interval, speech_spans, change_times,
+        max_frames=max_frames, min_change_gap=min_change_gap)
     frames = extract_frames(media_path, course_dir,
                             interval=interval, progress_cb=progress_cb,
                             should_cancel=should_cancel,
                             speech_spans=speech_spans,
-                            crop=float(cfg.get("ocr_bottom_crop") or 0.22))
+                            crop=crop,
+                            sample_times=sample_times)
     if not frames:
         return []
 
@@ -376,11 +565,30 @@ def extract_ocr_subtitles(
     results.sort(key=lambda x: x[0])
 
     # cue merging: with ASR-guided sampling the gaps between probes vary, so
-    # merge on each pair's actual spacing instead of a fixed interval
-    cues = merge_cues(results, _median_gap(results) or interval)
+    # merge on each pair's actual spacing instead of a fixed interval; real
+    # scene-change times snap cue boundaries when available
+    cues = merge_cues(results, _median_gap(results) or interval,
+                      change_times=change_times or None)
     cues = merge_fragments(cues)
     for c in cues:
         c["source"] = OCR_PREFIX
+    # T36: one API-call record for the course log detail (frame times, model)
+    log_list = cfg.get("_call_log")
+    if isinstance(log_list, list):
+        log_list.append({
+            "stage": "ocr", "model": prov.get("model", ""),
+            "frames": len(entries), "cues": len(cues),
+            "frame_times": [round(t, 1) for t in sample_times],
+        })
+    # B5: store the vision result in the cache (best-effort)
+    if cache_key:
+        try:
+            from pipeline import cache as cache_mod
+            cache_mod.store("ocr", cache_key, cues, duration=duration or 0.0,
+                            provider=prov.get("base_url", ""),
+                            model=prov.get("model", ""))
+        except Exception:  # noqa: BLE001
+            pass
     if progress_cb:
         progress_cb(0.95, f"OCR 提取 {len(cues)} 条字幕")
     return cues

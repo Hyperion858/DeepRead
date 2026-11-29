@@ -39,7 +39,7 @@ from pipeline.transcribe import (
     normalize_media_duration,
     validate_timeline,
 )
-from pipeline.align import align
+from pipeline.align import fuse, embedded_trust
 from pipeline import backup as backup_mod
 from pipeline import health as health_mod
 from pipeline import logs as logs_mod
@@ -409,6 +409,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # ASR 提交方式: "segmented" 本地切段直传（兜底模式，默认）；
     # "filetrans" 整段 URL 交给云厂商录音文件识别（需厂商可回源下载）
     "asr_mode": "segmented",
+    # OCR 场景采样（B3）：底部字幕带 scene 检测阈值与采样预算
+    "ocr_scene_threshold": 0.12,  # ffmpeg scene 变化检测阈值（0~1，越小越敏感）
+    "ocr_max_frames": 80,         # 单次任务最多识别的帧数
+    "ocr_min_change_gap": 0.8,    # 相邻字幕变化点最小间隔（秒），更近的变化被合并
+    # 中间产物缓存（B5）：ASR/OCR 结果按媒体内容哈希落盘复用
+    "cache_enabled": True,
     # 公网回调域名（如 Tailscale Funnel 地址）— filetrans 模式下厂商从这里
     # 下载音频（带签名临时 token，无需登录态）
     "public_base_url": "",
@@ -709,7 +715,60 @@ def _cleanup_course_intermediates(cid: str) -> None:
         shutil.rmtree(course_dir(cid) / name, ignore_errors=True)
 
 
-def set_stage(cid: str, stage: str, detail: str = "", progress: float | None = None) -> None:
+def _sweep_stale_intermediates(max_age_days: int = 7) -> None:
+    """T35: reclaim intermediates from dead runs at pipeline startup.
+
+    Courses stuck in error/cancelled keep their audio/ + ocr_frames/ (the
+    success path's _cleanup_course_intermediates never ran). After
+    ``max_age_days`` they are regenerable junk — sweep them. NEVER touches
+    media/, source.json, lesson.json, meta.json, gate_debug.json (the
+    permanent record a failure diagnosis may still need).
+    """
+    cutoff = time.time() - max_age_days * 86400
+    try:
+        candidates = list(COURSES_DIR.iterdir())
+    except OSError:
+        return
+    for d in candidates:
+        if not d.is_dir():
+            continue
+        try:
+            status = read_json(d / "status.json", {}) or {}
+        except Exception:  # noqa: BLE001 — sweep is best-effort
+            continue
+        if status.get("stage") not in ("error", "cancelled"):
+            continue
+        try:
+            updated = datetime.fromisoformat(str(status.get("updated_at") or ""))
+            if updated.timestamp() > cutoff:
+                continue
+        except (ValueError, TypeError):
+            continue
+        for name in ("audio", "ocr_frames"):
+            shutil.rmtree(d / name, ignore_errors=True)
+
+
+def _capped_detail(detail: Any, limit: int = 200_000) -> Any:
+    """Cap a runlog detail payload: a serialized payload above ``limit`` bytes
+    is replaced by a truncation marker + preview, so one chatty entry can't
+    bloat the JSONL log (and the frontend that renders it)."""
+    try:
+        blob = json.dumps(detail, ensure_ascii=False, default=str)
+    except Exception:
+        return {"_error": "detail not serializable"}
+    if len(blob.encode("utf-8", "replace")) <= limit:
+        return detail
+    return {"_truncated": True, "_preview": blob[:2000]}
+
+
+def set_stage(cid: str, stage: str, detail: str = "", progress: float | None = None,
+              runlog: bool = True) -> None:
+    """Update status.json (and, unless ``runlog=False``, the course runlog).
+
+    T36: in-stage progress callbacks pass runlog=False — the old behavior
+    flooded the course log with 「转写分段 X/N」「OCR 识别 X/N 帧」 noise;
+    stages now log one entry at start and one summary at completion.
+    """
     # serialize the read-modify-write on status.json: worker threads emit
     # progress callbacks concurrently and a torn update used to lose fields
     with _course_lock(cid):
@@ -727,15 +786,16 @@ def set_stage(cid: str, stage: str, detail: str = "", progress: float | None = N
         if progress is not None:
             status["progress"] = round(max(0.0, min(1.0, progress)), 3)
         write_json(course_dir(cid) / "status.json", status)
-    # per-course runlog: every stage transition lands here too (separate lock —
-    # the course lock is not reentrant and is already held above)
-    append_runlog(cid, {
-        "stage": stage,
-        "message": detail or stage,
-        "detail": detail,
-        "progress": status.get("progress"),
-        "level": "error" if stage == "error" else ("warn" if stage == "cancelled" else "info"),
-    })
+    if runlog:
+        # per-course runlog: every stage transition lands here too (separate
+        # lock — the course lock is not reentrant and is already held above)
+        append_runlog(cid, {
+            "stage": stage,
+            "message": detail or stage,
+            "detail": detail,
+            "progress": status.get("progress"),
+            "level": "error" if stage == "error" else ("warn" if stage == "cancelled" else "info"),
+        })
 
 
 def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = None) -> None:
@@ -757,6 +817,9 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
     _result: dict[str, Any] = {"done": False}
     # new run -> archive the previous run's per-course log (10 runs kept)
     rotate_runlog(cid)
+    # T35: dead runs (error/cancelled, older than 7 days) still hold their
+    # audio/ + ocr_frames/ — sweep them once per run, never per course
+    _sweep_stale_intermediates()
 
     def _watchdog() -> None:
         while not _result["done"] and _time.time() - started < timeout_sec:
@@ -774,6 +837,9 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
     try:
         try:
             cfg = load_config()
+            # T36: every model call in this run appends a summary record here;
+            # the fused-log entry carries it as detail for the course log UI
+            cfg["_call_log"] = []
 
             # A2: normalize A/V stream duration mismatch BEFORE anything reads
             # the media clock. An mp4 muxed with a longer audio stream made
@@ -788,10 +854,6 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
             if norm_dur > 0:
                 meta["duration"] = norm_dur
                 write_json(cdir / "meta.json", meta)
-
-            # weight per channel: embedded (human-authored) > ocr (frame-sampled)
-            # > asr (audio-derived). Fusion prefers higher-weight text.
-            channel_weight = {"embedded": 3, "OCR": 2, "asr": 1}
 
             embedded_lines: list[dict[str, Any]] = []
             ocr_lines: list[dict[str, Any]] = []
@@ -842,38 +904,79 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
                     media_path,
                     cfg=cfg,
                     workdir=cdir,
-                    progress_cb=lambda p, msg: set_stage(cid, "transcribing", msg, 0.15 + 0.55 * p),
+                    progress_cb=lambda p, msg: set_stage(cid, "transcribing", msg, 0.15 + 0.55 * p, runlog=False),
                     should_cancel=lambda: bool(job and job.cancelled),
                     workers=max(1, int(cfg.get("asr_workers") or 4)),
                     audio_url=audio_url,
                 )
+                # T36: one completion summary for the whole ASR stage
+                append_runlog(cid, {
+                    "stage": "transcribing", "level": "info",
+                    "message": f"转写完成：{len(asr_segments)} 段",
+                    "progress": 0.7,
+                })
 
             # 3. OCR burned-in subtitles (video only) — ASR-guided sampling:
             #    one frame per spoken sentence (text cross-check) plus dense
-            #    sampling in silent stretches (captions without speech)
+            #    sampling in silent stretches (captions without speech).
+            #    T32: when the embedded track passed embedded_trust it already
+            #    IS the sentence timeline — OCR frames would add vision cost
+            #    for zero fusion value, so skip the channel entirely.
+            _trust_embedded = False
+            if embedded_lines:
+                _trust_embedded = embedded_trust(
+                    embedded_lines,
+                    asr_count=len(asr_segments),
+                    media_dur=float(meta.get("duration") or 0),
+                )
             if "ocr" in channels and meta.get("kind") == "video":
-                step += 1
-                set_stage(cid, "ocr", "OCR 识别画面硬字幕…", 0.72)
-                try:
-                    ocr_lines = extract_ocr_subtitles(
-                        media_path, cdir, cfg,
-                        progress_cb=lambda p, msg: set_stage(cid, "ocr", msg, 0.72 + 0.18 * p),
-                        should_cancel=lambda: bool(job and job.cancelled),
-                        workers=max(1, int(cfg.get("ocr_workers") or 6)),
-                        interval=max(0.5, float(cfg.get("ocr_interval") or 1.0)),
-                        speech_spans=asr_segments,
-                    )
-                except Exception as ocr_exc:  # noqa: BLE001 — OCR is best-effort
-                    set_stage(cid, "ocr", f"OCR 失败: {ocr_exc}", 0.9)
-                    ocr_lines = []
+                if _trust_embedded:
+                    set_stage(cid, "ocr", "字幕轨可信，跳过 OCR 通道", 0.72)
+                    log_event("runtime", "字幕轨可信，跳过 OCR 通道", course_id=cid)
+                else:
+                    step += 1
+                    set_stage(cid, "ocr", "OCR 识别画面硬字幕…", 0.72)
+                    try:
+                        ocr_lines = extract_ocr_subtitles(
+                            media_path, cdir, cfg,
+                            progress_cb=lambda p, msg: set_stage(cid, "ocr", msg, 0.72 + 0.18 * p, runlog=False),
+                            should_cancel=lambda: bool(job and job.cancelled),
+                            workers=max(1, int(cfg.get("ocr_workers") or 6)),
+                            interval=max(0.5, float(cfg.get("ocr_interval") or 1.0)),
+                            speech_spans=asr_segments,
+                        )
+                    except Exception as ocr_exc:  # noqa: BLE001 — OCR is best-effort
+                        set_stage(cid, "ocr", f"OCR 失败: {ocr_exc}", 0.9)
+                        ocr_lines = []
+                    append_runlog(cid, {
+                        "stage": "ocr", "level": "info",
+                        "message": f"OCR 完成：{len(ocr_lines)} 条字幕",
+                        "progress": 0.9,
+                    })
 
-            # 4. fusion
-            caption_lines = embedded_lines + ocr_lines
-            caption_lines.sort(key=lambda x: x["start"])
+            # 4. fusion (T32/T33: level dispatch — trusted embedded → L1,
+            #    otherwise OCR trunk → L2, no cues → L3 pure ASR)
             log_event("runtime", f"通道结果：内嵌字幕 {len(embedded_lines)} 条 / OCR {len(ocr_lines)} 条 / ASR {len(asr_segments)} 段",
                       course_id=cid)
-            set_stage(cid, "aligning", f"融合 {len(caption_lines)} 条字幕 + {len(asr_segments)} 段转写…", 0.9)
-            segments = align(asr_segments, caption_lines, cfg=cfg)
+            set_stage(cid, "aligning", f"融合 {len(embedded_lines) + len(ocr_lines)} 条字幕 + {len(asr_segments)} 段转写…", 0.9)
+            segments = fuse(asr_segments, embedded_lines, ocr_lines, cfg=cfg,
+                            media_dur=float(meta.get("duration") or 0),
+                            embedded_trusted=_trust_embedded or None)
+            # T36: fused summary carries the channel output + per-call API
+            # records as structured detail (frontend renders it in a dialog)
+            append_runlog(cid, {
+                "stage": "fused", "level": "info",
+                "message": (f"融合完成：{len(segments)} 句"
+                            f"（内嵌 {len(embedded_lines)} / OCR {len(ocr_lines)} / ASR {len(asr_segments)}）"),
+                "detail": _capped_detail({
+                    "embedded": embedded_lines,
+                    "ocr": ocr_lines,
+                    "asr": [{"start": s.get("start"), "end": s.get("end"), "text": s.get("text")}
+                            for s in asr_segments],
+                    "api_calls": cfg.get("_call_log") or [],
+                }),
+                "progress": 0.9,
+            })
 
             # final timeline guard: the fused segments must sit on the real
             # media clock. Never trust sum-of-durations here — overlapping
@@ -913,7 +1016,7 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
             lesson = generate_lesson(
                 segments,
                 cfg=cfg,
-                progress_cb=lambda p, msg: set_stage(cid, "generating", msg, 0.92 + 0.07 * p),
+                progress_cb=lambda p, msg: set_stage(cid, "generating", msg, 0.92 + 0.07 * p, runlog=False),
                 should_cancel=lambda: bool(job and job.cancelled),
             )
             write_json(cdir / "lesson.json", lesson)
@@ -1013,6 +1116,8 @@ async def put_config(request: Request):
               "asr_mode", "public_base_url",
               "asr_engine",
               "ocr_workers", "ocr_interval", "ocr_bottom_crop", "asr_workers", "translate_workers",
+              "ocr_scene_threshold", "ocr_max_frames", "ocr_min_change_gap",
+              "cache_enabled",
               "backup_enabled", "backup_time", "backup_keep", "backup_include_media"):
         if k in body:
             cfg[k] = body[k]
@@ -1051,9 +1156,19 @@ async def list_models(provider_id: str = ""):
         ids = [m.get("id") for m in data if m.get("id")]
     except httpx.HTTPError as exc:
         raise HTTPException(502, f"连接失败: {exc}")
+    # T37: persist the fetched model list per provider so the dropdowns work
+    # after restart / offline. Fresh list replaces the previously fetched one
+    # but custom hand-typed models (absent from the provider list) survive.
+    pool = dict(cfg.get("global_models") or {})
+    prev = pool.get(pid) or []
+    merged = list(dict.fromkeys(list(ids) + [m for m in prev if m not in ids]))
+    pool[pid] = merged
+    cfg["global_models"] = pool
+    save_config(cfg)
+    log_event("action", "获取模型列表并保存", detail=f"provider={pid} models={len(merged)}")
     # tag each model with what it can do so the UI can show a capability chip
     from pipeline.model_kind import classify_many
-    return {"models": ids, "caps": classify_many(ids)}
+    return {"models": ids, "caps": classify_many(ids), "saved_models": merged}
 
 
 

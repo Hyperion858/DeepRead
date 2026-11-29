@@ -2120,6 +2120,15 @@ function renderSettings() {
     if (modelCache[providerId]) return modelCache[providerId];
     const res = await api(`/api/config/models?provider_id=${encodeURIComponent(providerId)}`);
     modelCache[providerId] = res;
+    // T37: the server persisted the fetched list — mirror it into the working
+    // pool so later saves don't overwrite it with a stale copy
+    const saved = res.saved_models || res.models;
+    if (Array.isArray(saved) && saved.length) {
+      globalPool[providerId] = [...saved];
+      if (cfgCache) {
+        cfgCache.global_models = { ...(cfgCache.global_models || {}), [providerId]: [...saved] };
+      }
+    }
     return res;
   }
 
@@ -2656,6 +2665,14 @@ function renderLogs() {
 }
 
 /* ---------------- log detail / per-course log modals ---------------- */
+function detailText(d) {
+  // T36: runlog details are structured objects now; legacy entries carry a
+  // plain string — render both (objects as pretty JSON)
+  if (d == null) return "";
+  if (typeof d === "string") return d;
+  try { return JSON.stringify(d, null, 2); } catch { return String(d); }
+}
+
 function showLogDetail(e) {
   document.querySelectorAll(".cal-overlay").forEach((el) => el.remove());
   const overlay = document.createElement("div");
@@ -2668,11 +2685,12 @@ function showLogDetail(e) {
         <div><span class="log-dk">时间</span>${esc((e.ts || "").replace("T", " ").slice(0, 19))}</div>
         <div><span class="log-dk">类别</span>${esc(e.category || "")}</div>
         <div><span class="log-dk">级别</span>${esc(e.level || "info")}</div>
+        ${e.stage ? `<div><span class="log-dk">阶段</span>${esc(e.stage)}</div>` : ""}
         ${e.course_id ? `<div><span class="log-dk">课程</span>${esc(e.course_id)}</div>` : ""}
         ${e.seq ? `<div><span class="log-dk">序号</span>${esc(e.seq)}</div>` : ""}
       </div>
       <div class="log-detail-msg">${esc(e.message || "")}</div>
-      ${e.detail ? `<pre class="log-detail-pre">${esc(e.detail)}</pre>` : ""}
+      ${e.detail ? `<pre class="log-detail-pre">${esc(detailText(e.detail))}</pre>` : ""}
       <div class="form-actions" style="margin-top:14px">
         <button class="primary cal-close" style="flex:1">关闭</button>
       </div>
@@ -2716,13 +2734,49 @@ async function showCourseLogs(cid) {
     const items = data.entries || [];
     if (!items.length) { listEl.innerHTML = `<div class="panel-empty">暂无日志</div>`; return; }
     const catTag = (c) => ({ runtime: "运行", pipeline: "生成", action: "操作", runlog: "课程日志" }[c] || c);
-    listEl.innerHTML = items.map((e) => `
-      <div class="log-row ${e.level === "error" ? "log-err" : e.level === "warn" ? "log-warn" : ""}">
-        <span class="log-ts">${esc((e.ts || "").replace("T", " ").slice(0, 19))}</span>
-        <span class="log-cat">${catTag(e.category)}</span>
-        <span class="log-msg">${esc(e.message || "")}</span>
-        ${e.detail ? `<div class="log-detail">${esc(e.detail)}</div>` : ""}
+    // T36: fold entries into per-minute groups — each group shows its first
+    // 2 rows and a 「N 条」 header; clicking expands the rest. Entries with a
+    // detail payload (channel output / API-call summary) get a 详情 button
+    // that opens the structured JSON in a dialog; legacy entries without
+    // detail just render their message.
+    const groups = [];
+    for (const e of items) {
+      const key = (e.ts || "").slice(0, 16);
+      const last = groups[groups.length - 1];
+      if (last && last.key === key) last.items.push(e);
+      else groups.push({ key, ts: (e.ts || "").replace("T", " ").slice(0, 16), items: [e] });
+    }
+    listEl.innerHTML = groups.map((g, gi) => `
+      <div class="log-group collapsed" data-g="${gi}">
+        <button class="log-group-head" data-toggle="${gi}">
+          <span class="log-group-arrow">▸</span>
+          <span class="log-group-ts">${esc(g.ts)}</span>
+          <span class="log-group-n">${g.items.length} 条</span>
+        </button>
+        <div class="log-group-body">
+          ${g.items.map((e, ei) => `
+            <div class="log-row ${e.level === "error" ? "log-err" : e.level === "warn" ? "log-warn" : ""} ${ei >= 2 ? "log-extra" : ""}">
+              <span class="log-ts">${esc((e.ts || "").replace("T", " ").slice(11, 19))}</span>
+              <span class="log-cat">${catTag(e.category || "runlog")}</span>
+              <span class="log-msg">${esc(e.message || "")}</span>
+              ${e.detail ? `<button class="log-detail-btn" data-detail="${gi}:${ei}">详情</button>` : ""}
+            </div>`).join("")}
+        </div>
       </div>`).join("");
+    listEl.querySelectorAll("[data-toggle]").forEach((btn) => {
+      btn.onclick = () => {
+        const gEl = btn.closest(".log-group");
+        const collapsed = gEl.classList.toggle("collapsed");
+        btn.querySelector(".log-group-arrow").textContent = collapsed ? "▸" : "▾";
+      };
+    });
+    listEl.querySelectorAll("[data-detail]").forEach((btn) => {
+      btn.onclick = () => {
+        const [gi, ei] = btn.dataset.detail.split(":").map(Number);
+        const entry = groups[gi] && groups[gi].items[ei];
+        if (entry) showLogDetail({ ...entry, category: entry.category || "runlog", course_id: cid });
+      };
+    });
   } catch (err) {
     listEl.innerHTML = `<div class="panel-empty">加载失败: ${esc(err.message)}</div>`;
   }

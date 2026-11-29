@@ -4,7 +4,7 @@ lawyer 20261128164307) reproduced with stub channel data.
 Regression targets:
   * canonicalize_timeline: stable sort, cross-channel duplicate merge,
     distinct-overlap trimming, 0:00 title-orphan case;
-  * align() source fixes: borrowed caption end clamped to the next ASR
+  * fuse() L2 source fixes: borrowed caption end clamped to the next ASR
     sentence, orphan caption dropped when it duplicates an emitted sentence;
   * end-to-end: farm-shaped channel data (ASR backbone + scattered captions)
     must fuse into a timeline that passes validate_timeline.
@@ -120,19 +120,20 @@ def test_canonicalize_clamps_negative_and_drops_degenerate():
 
 
 # --------------------------------------------------------------------------
-# align() source fixes (cfg=None -> no LLM arbiter, pure rule path)
+# fuse() source fixes via the L2 path (cfg=None -> no LLM arbiter, pure rules)
 # --------------------------------------------------------------------------
 
 def test_align_borrowed_caption_end_is_clamped_to_next_sentence():
     """farm case: a sponsor caption spanning two ASR sentences must not lend
-    its end (30.76) to the first sentence any more — the borrow is clamped to
-    the next ASR start."""
+    its end (30.76) to the first sentence any more. In the L2 dispatch a
+    dissimilar caption is a WEAK match: the ASR sentence keeps its own text
+    and timing (uncertain), so the borrowed end simply cannot happen."""
     asr = [
         _seg(20.0, 25.0, "the quick brown fox jumps over the fence"),
         _seg(25.5, 30.0, "lazy dog sleeps under the old oak tree"),
     ]
     captions = [_seg(22.0, 30.76, "SUPERMARKET DISCOUNT", source="OCR")]
-    out = al.align(asr, captions, cfg=None)
+    out = al.fuse(asr, [], captions, cfg=None)
     _clean(out)
     first = next(s for s in out if "fox" in s["text"])
     assert first["end"] <= 25.5 + 1e-6, f"borrow not clamped: end={first['end']}"
@@ -140,36 +141,38 @@ def test_align_borrowed_caption_end_is_clamped_to_next_sentence():
 
 def test_align_drops_orphan_caption_that_duplicates_first_sentence():
     """lawyer case: a 0:00 title card duplicating the first spoken sentence
-    must not survive as a second entry starting at 0.00."""
+    must not survive as a second entry starting at 0.00. In L2 the prefix
+    rule (asr_n.startswith(cue_n)) routes the sentence to the ASR text on
+    trunk timing — one entry at 0:00, no orphan copy."""
     asr = [
         _seg(0.0, 4.49, "大家好我是律师张三今天讲合同纠纷"),
         _seg(5.0, 9.0, "第一个要点是违约责任的认定标准"),
     ]
     captions = [_seg(0.0, 4.49, "大家好我是律师张三", source="OCR")]
-    out = al.align(asr, captions, cfg=None)
+    out = al.fuse(asr, [], captions, cfg=None)
     starts = [round(s["start"], 2) for s in out]
     assert len([x for x in starts if x == 0.0]) == 1, f"0:00 duplicated: {out}"
     _clean(out)
 
 
 def test_align_zero_title_dissimilar_still_passes_gate_via_canonical():
-    """Even when the title text is NOT similar to the speech (so the orphan
-    skip cannot catch it), canonicalization resolves the 0:00 overlap and the
-    timeline passes validate_timeline."""
+    """When the title text is NOT similar to the speech, the L2 weak-match
+    rule keeps the ASR sentence's own timing and never lets the decorative
+    caption into the timeline — validate_timeline passes."""
     asr = [
         _seg(0.0, 4.49, "welcome back to the channel everybody"),
         _seg(5.0, 9.0, "today we talk about contract law basics"),
         _seg(9.5, 14.0, "the first rule is offer and acceptance"),
     ]
     captions = [_seg(0.0, 4.49, "EPISODE 12", source="OCR")]
-    out = al.align(asr, captions, cfg=None)
+    out = al.fuse(asr, [], captions, cfg=None)
     ok, reason = tr.validate_timeline(out, 14.0)
     assert ok, reason
     _clean(out)
 
 
 # --------------------------------------------------------------------------
-# end-to-end: farm-shaped channel data through align() + the A4 gate
+# end-to-end: farm-shaped channel data through fuse() L2 + the A4 gate
 # --------------------------------------------------------------------------
 
 def test_farm_shaped_channels_fuse_to_gate_clean_timeline():
@@ -193,7 +196,7 @@ def test_farm_shaped_channels_fuse_to_gate_clean_timeline():
     seen_pool = [" ".join(vocab[6 * i:6 * i + 6]) for i in range(n)]
     assert len({al._norm(t) for t in seen_pool}) == n
     # the pipeline only computes similarity for two pair families:
-    #   * asr text vs cue text  (warp anchors, threshold 0.5)
+    #   * asr text vs cue text  (L2 slot candidates, weak threshold 0.4)
     #   * fused entry vs fused entry (duplicate merge, threshold 0.6)
     # so those are the only pairwise distances that must stay low
     cue_idx = set(range(0, n, 3))
@@ -219,7 +222,8 @@ def test_farm_shaped_channels_fuse_to_gate_clean_timeline():
     embedded.insert(0, _seg(0.0, 1.5, asr[0]["text"], source="OCR"))
     embedded.append(_seg(3 * step - 1.0, 3 * step + 2.0, "SPONSOR CARD", source="OCR"))
 
-    out = al.align(asr, embedded, cfg=None)
+    # all 17 cues ride the OCR channel (untrusted → L2 slot dispatch)
+    out = al.fuse(asr, [], embedded, cfg=None)
     ok, reason = tr.validate_timeline(out, dur)
     assert ok, reason
     _clean(out)

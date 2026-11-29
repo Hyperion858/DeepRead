@@ -1,10 +1,16 @@
-"""Align & merge the ASR transcript with embedded subtitles.
+"""Fuse the ASR transcript with burned/embedded subtitle cues.
 
-Strategy: ASR timeline is the backbone (it covers the whole audio). Embedded
-subtitle lines are mapped onto ASR segments by time overlap; where they agree,
-the embedded text (usually human-authored) wins; where they disagree strongly,
-keep ASR text and flag `uncertain` so the UI/lesson layer can double-check.
-Also merges fragmented ASR segments into sentence-level units.
+Dispatch by cue trust (``fuse``):
+  L1 — a trusted embedded track (``embedded_trust``) IS the sentence
+       timeline; ASR only fills holes;
+  L2 — otherwise cues (OCR / untrusted embedded) provide the slot timeline
+       and ASR sentences snap onto slots by time + text similarity, with an
+       LLM arbiter for the genuinely ambiguous middle band;
+  L3 — no usable cues: pure ASR, fragments already merged into sentences.
+
+The output of every level goes through ``_finalize_results`` (lang re-derive,
+dedupe, ``canonicalize_timeline``) so the A4 gate never sees raw fusion
+residue.
 """
 from __future__ import annotations
 
@@ -195,115 +201,72 @@ def split_long_segment(seg: dict[str, Any], max_chars: int = 120) -> list[dict[s
     return out
 
 
-def _warp_asr_to_cues(asr: list[dict[str, Any]], cues: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Warp ASR segment times onto cue times.
+def embedded_trust(
+    cues: list[dict[str, Any]],
+    asr_count: int = 0,
+    media_dur: float = 0.0,
+) -> bool:
+    """Decide whether an embedded subtitle track may BE the sentence timeline (L1).
 
-    When embedded/OCR cues carry reliable timing (frame sampling for OCR,
-    authoring for embedded tracks), ASR's evenly-spread estimates within a
-    long window are the weaker clock. This maps each ASR segment matched to
-    a cue onto the cue's real interval, then re-flows unmatched segments
-    between anchored points.
+    Five checks, one-vote veto — any violation downgrades fusion to L2/L3
+    where cues only anchor timing instead of carrying sentences:
+      1. timestamps legal: finite, 0 <= start < end, starts ascending;
+      2. every cue is a plausible sentence (4..200 raw chars);
+      3. enough cues to cover the speech: >= max(3, 0.15 * asr sentence count);
+      4. language consistent (>= 90% of cues share one language);
+      5. time coverage >= 50% of the media (union of cue spans).
     """
-    # build anchor list: (asr_idx, cue_start, cue_end) matched by similarity
-    anchors: list[tuple[int, float, float]] = []
-    used_cues: set[int] = set()
-    for ai, seg in enumerate(asr):
-        best_i, best_sim = None, 0.0
-        for ci, cue in enumerate(cues):
-            if ci in used_cues:
-                continue
-            s = _similarity(seg["text"], cue["text"])
-            if s > best_sim:
-                best_sim, best_i = s, ci
-        if best_i is not None and best_sim > 0.5:
-            used_cues.add(best_i)
-            anchors.append((ai, cues[best_i]["start"], cues[best_i]["end"]))
-    anchors.sort(key=lambda a: a[0])
+    if not cues:
+        return False
+    prev_start = -1.0
+    spans: list[tuple[float, float]] = []
+    for c in cues:
+        try:
+            s = float(c.get("start", 0) or 0)
+            e = float(c.get("end", 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        if not (math.isfinite(s) and math.isfinite(e)):
+            return False
+        if s < 0 or e <= s:
+            return False
+        if s < prev_start - 1e-6:      # a subtitle track is ordered
+            return False
+        prev_start = s
+        spans.append((s, e))
+        text = str(c.get("text") or "").strip()
+        if not (4 <= len(text) <= 200):
+            return False
+    if len(cues) < max(3, int(asr_count * 0.15)):
+        return False
+    langs = [detect_lang(str(c.get("text") or "")) for c in cues
+             if _norm(str(c.get("text") or ""))]
+    if langs:
+        best = max(langs.count(x) for x in set(langs))
+        if best / len(langs) < 0.9:
+            return False
+    if media_dur and media_dur > 0:
+        covered, prev_end = 0.0, 0.0
+        for s, e in spans:             # spans are already start-ascending
+            covered += max(0.0, e - max(s, prev_end))
+            prev_end = max(prev_end, e)
+        if covered / media_dur < 0.5:
+            return False
+    return True
 
-    out: list[dict[str, Any]] = [None] * len(asr)
-    # place anchored segments at cue times
-    for ai, cs, ce in anchors:
-        seg = asr[ai]
-        dur = max(seg["end"] - seg["start"], 0.1)
-        cs = max(cs, 0.0)
-        out[ai] = {
-            **seg,
-            "start": cs,
-            "end": max(cs + dur * 0.6, ce) if ce - cs < dur else ce,
-            "source": seg.get("source", "asr"),
-            "aligned_to_cue": True,
-        }
-    # re-flow unmatched segments in the gaps between anchored ones
-    n = len(asr)
-    tail_cursor: float | None = None  # sequential placement for tail runs
-    for idx in range(n):
-        if out[idx] is not None:
-            tail_cursor = None
+
+def _prep_cues(cues: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Normalize raw caption cues for fusion: split bilingual burned-in
+    captions into (main, secondary); the secondary doubles as the free
+    translation so the translate step can skip the LLM."""
+    out: list[dict[str, Any]] = []
+    for sub in cues or []:
+        main, secondary = _split_bilingual(str(sub.get("text") or ""))
+        if not _norm(main):
             continue
-        # NEAREST previous anchor (anchors are sorted by asr index, so keep
-        # the last one below idx) — picking the first one below idx instead
-        # pinned `lo` to the FIRST anchor's cue end and let the spread
-        # multiplier grow without bound (observed farm/lawyer: unmatched
-        # segments scattered to 200 s+ on a 196 s video, overlapping the
-        # real timeline until the A4 gate rejected the course)
-        prev_anchor = None
-        for a in anchors:
-            if a[0] < idx:
-                prev_anchor = a
-            else:
-                break
-        next_anchor = next((a for a in anchors if a[0] > idx), None)
-        lo = prev_anchor[2] if prev_anchor else (asr[idx]["start"] if not next_anchor else 0.0)
-        hi = next_anchor[1] if next_anchor else None
-        seg = asr[idx]
-        dur = max(seg["end"] - seg["start"], 0.1)
-        # anchors are matched by text similarity, so cue times may arrive out
-        # of order relative to asr order — a non-positive gap would collapse
-        # or negate positions. Fall back to sequential tail placement instead.
-        if hi is not None and hi <= lo:
-            hi = None
-        if hi is None:
-            # no right anchor (leading run, tail run or inverted gap): lay
-            # segments sequentially by their own durations instead of dumping
-            # them all onto one instant (observed: 6 sentences sharing
-            # identical times) or onto a negative base
-            if tail_cursor is None:
-                tail_cursor = max(lo, 0.0)
-            new_start = tail_cursor
-            end = new_start + dur
-            tail_cursor = end
-        else:
-            # spread the run of unmatched segments evenly in [lo, hi)
-            run_start = (prev_anchor[0] + 1) if prev_anchor else 0
-            run = next_anchor[0] - run_start
-            before = idx - run_start
-            gap = hi - lo
-            run_total = sum(
-                max(asr[k]["end"] - asr[k]["start"], 0.1)
-                for k in range(run_start, next_anchor[0])
-            )
-            if run_total > gap > 0:
-                # the run's ASR-estimated durations cannot fit the anchored
-                # gap — tile the gap evenly instead (original durations would
-                # overlap the next anchor; observed farm: the resulting fused
-                # overlaps got canonicalized away and coverage fell < 80%)
-                slot = gap / max(run, 1)
-                new_start = lo + slot * before
-                end = lo + slot * (before + 1)
-            else:
-                new_start = max(lo + gap * (before / max(run, 1)), 0.0)
-                # never spill past the next anchor (the even spread puts the
-                # run's last segment at hi + dur when its own dur exceeds
-                # the per-slot share)
-                end = min(new_start + dur, hi)
-        out[idx] = {
-            **seg,
-            "start": new_start,
-            "end": end,
-        }
-    result = [x for x in out if x]
-    result.sort(key=lambda x: x["start"])
-    return result
+        out.append({**sub, "text": main, "caption_translation": secondary,
+                    "lang": detect_lang(main)})
+    return out
 
 
 def _split_bilingual(text: str) -> tuple[str, str]:
@@ -341,189 +304,136 @@ def _split_bilingual(text: str) -> tuple[str, str]:
     return main, secondary
 
 
-def align(asr_segments: list[dict[str, Any]], embedded: list[dict[str, Any]],
-          cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    # normalize + merge ASR fragments first
-    asr = merge_asr_fragments(asr_segments)
-    asr = [s for s in (split_long_segment(s) for s in asr) for s in s]
+def _fuse_l1_embedded(
+    asr: list[dict[str, Any]],
+    cues: list[dict[str, Any]],
+    cfg: dict[str, Any] | None,
+    media_dur: float,
+) -> list[dict[str, Any]] | None:
+    """L1: trusted embedded cues ARE the sentences; ASR only fills holes.
 
-    if not embedded:
-        for s in asr:
-            s["uncertain"] = False
-        return asr
-
-    # bilingual burned-in captions (EN+ZH douyin style) poison every
-    # comparison — split into (main, secondary); secondary doubles as the
-    # free translation so the translate step can skip the LLM
-    split_subs = []
-    for sub in embedded:
-        main, secondary = _split_bilingual(sub["text"])
-        if not _norm(main):
-            continue
-        split_subs.append({**sub, "text": main, "caption_translation": secondary,
-                           "lang": detect_lang(main)})
-    embedded = split_subs
-
-    # caption-only path: no ASR at all, cues ARE the timeline (accurate times)
-    if not asr:
-        results = []
-        for i, sub in enumerate(embedded):
-            if _norm(sub["text"]):
-                results.append({
-                    "start": sub["start"],
-                    "end": sub["end"],
-                    "text": sub["text"],
-                    "lang": sub.get("lang") or "en",
-                    "source": sub.get("source", "embedded"),
-                    "uncertain": False,
-                })
-        results.sort(key=lambda x: x["start"])
-        return canonicalize_timeline(results)
-
-    # when cues have trustworthy timing, warp the ASR timeline onto them
-    asr = _warp_asr_to_cues(asr, embedded)
-
-    used_embedded: set[int] = set()
+    Returns None when the cues leave more than half of the ASR sentences
+    uncovered — the "trusted" track clearly doesn't match the speech, and
+    the caller must fall through to L2 instead of shipping a Swiss cheese.
+    """
     results: list[dict[str, Any]] = []
-    ambiguous: list[dict[str, Any]] = []   # handed to the LLM arbiter after the loop
-
-    for k, seg in enumerate(asr):
-        s_start, s_end = seg["start"], seg["end"]
-        span = max(s_end - s_start, 0.1)
-        # embedded lines overlapping this ASR segment by >30% of their own duration
-        overlapping = []
-        for i, sub in enumerate(embedded):
-            ov_start = max(s_start, sub["start"])
-            ov_end = min(s_end, sub["end"])
-            ov = ov_end - ov_start
-            sub_dur = max(sub["end"] - sub["start"], 0.1)
-            if ov > 0 and ov / sub_dur > 0.3:
-                overlapping.append((i, sub))
-        overlapping.sort(key=lambda x: x[1]["start"])
-
-        if not overlapping:
-            results.append({**seg, "source": "asr", "uncertain": False})
-            continue
-
-        sub_text = " ".join((sub["text"] if sub["lang"] == "en" else sub["text"])
-                            for _, sub in overlapping)
-        for i, _ in overlapping:
-            used_embedded.add(i)
-
-        sim = _similarity(seg["text"], sub_text)
-        asr_n, sub_n = _norm(seg["text"]), _norm(sub_text)
-        if sim > 0.75:
-            # strong agreement: caption text is human-authored, take it whole
-            results.append({
-                **seg,
-                "text": sub_text,
-                "source": "embedded",
-                "uncertain": False,
-            })
-        elif sub_n and asr_n.startswith(sub_n):
-            # caption is a prefix of the ASR text: OCR caught the caption
-            # mid-fade or the caption summarizes — ASR is the full sentence
-            results.append({**seg, "source": "asr", "uncertain": False})
-        elif asr_n and sub_n.startswith(asr_n) and len(sub_n) > len(asr_n):
-            # ASR is a prefix of the caption: ASR missed the tail, the burned
-            # caption carries it — take the caption
-            results.append({
-                **seg,
-                "text": sub_text,
-                "source": "embedded",
-                "uncertain": False,
-            })
-        elif sim > 0.4 and len(sub_n) >= len(asr_n) * 0.6:
-            # partial agreement: genuinely ambiguous — hand it to the LLM
-            # arbiter (batched after the loop); till then keep ASR, flag it.
-            # NOTE: the arbiter must update the result DICT OBJECT, not an
-            # index — `results` is re-sorted before the arbiter runs, which
-            # invalidates append-time indices (observed: the arbitrated text
-            # overwrote a random other sentence while the original stayed,
-            # producing duplicate sentences with identical times)
-            slot = {**seg, "source": "asr", "uncertain": True}
-            ambiguous.append({
-                "asr": seg["text"],
-                "caption": sub_text,
-                "slot": slot,
-                "seg": seg,
-                "sub_text": sub_text,
-            })
-            results.append(slot)
-        else:
-            # weak match: keep the ASR text (more complete) but BORROW the
-            # caption's timing when the warp didn't anchor this segment —
-            # never let a fragmentary caption degrade the text.
-            if overlapping and not seg.get("aligned_to_cue"):
-                first = overlapping[0][1]
-                last = overlapping[-1][1]
-                new_start = min(seg["start"], first["start"])
-                new_end = max(seg["end"], last["end"])
-                # clamp the borrowed window to the ASR neighbours: the caption
-                # span must never swallow the previous or the next ASR
-                # sentence (observed farm: borrowed end 30.76 > next
-                # sentence's start 23.72 -> A4 gate rejected the course)
-                if k > 0:
-                    new_start = max(new_start, asr[k - 1]["end"])
-                if k + 1 < len(asr):
-                    new_end = min(new_end, asr[k + 1]["start"])
-                if new_end - new_start > 0.1:
-                    results.append({
-                        **seg,
-                        "start": new_start,
-                        "end": new_end,
-                        "source": "asr",
-                        "uncertain": True,
-                    })
-                else:
-                    results.append({**seg, "source": "asr", "uncertain": True})
-            else:
-                results.append({**seg, "source": "asr", "uncertain": True})
-
-    # embedded lines that matched no ASR segment (e.g. ASR dropped them): append.
-    # EXCEPT captions that merely duplicate an already-emitted sentence:
-    # a 0:00 title card overlapping the first spoken sentence used to slip
-    # in as a second entry starting at 0.00 (observed lawyer: gate rejected
-    # "第 1 句 start 0.00 < prev_end 4.49")
-    orphans = [embedded[i] for i in range(len(embedded)) if i not in used_embedded]
-    for sub in orphans:
-        if not _norm(sub["text"]):
-            continue
-        sub_dur = max(sub["end"] - sub["start"], 0.1)
-        duplicated = any(
-            (min(sub["end"], r["end"]) - max(sub["start"], r["start"])) > 0.5 * sub_dur
-            and _similarity(sub["text"], r["text"]) > 0.5
-            for r in results
-        )
-        if duplicated:
-            continue
+    for cue in cues:
         results.append({
-            "start": sub["start"],
-            "end": sub["end"],
-            "text": sub["text"],
-            "lang": sub.get("lang") or detect_lang(sub["text"]),
-            "caption_translation": sub.get("caption_translation", ""),
-            "source": "embedded",
+            "start": cue["start"],
+            "end": cue["end"],
+            "text": cue["text"],
+            "lang": cue.get("lang") or "en",
+            "source": cue.get("source", "embedded"),
+            "caption_translation": cue.get("caption_translation", ""),
             "uncertain": False,
         })
+    # ASR 补洞: a spoken sentence with no overlap on any cue sits in a hole
+    filled = 0
+    for seg in asr:
+        overlapped = any(
+            min(seg["end"], r["end"]) - max(seg["start"], r["start"]) > 0
+            for r in results
+        )
+        if not overlapped:
+            filled += 1
+            results.append({**seg, "source": "asr", "uncertain": False})
+    if asr and filled > len(asr) * 0.5:
+        return None                     # 补洞过半 → cues 与语音脱节，降 L2
+    return results
 
-    results.sort(key=lambda x: x["start"])
 
-    # LLM arbiter for the genuinely ambiguous middle band (0.4 < sim <= 0.75):
-    # one batched chat call merges ASR + caption per sentence with context —
-    # far better than char-level rules for homophone vs. typo errors
+def _fuse_l2_ocr(
+    asr: list[dict[str, Any]],
+    trunk: list[dict[str, Any]],
+    cfg: dict[str, Any] | None,
+    media_dur: float,
+) -> list[dict[str, Any]]:
+    """L2: cue sequence is the slot timeline; ASR sentences snap onto slots.
+
+    Candidate slots for an ASR sentence: center within 1.5 s of the ASR
+    center OR time overlap > 0.2 s; the best candidate by text similarity
+    wins. Cheap text rules first (sim > 0.75 → trunk text; either side is a
+    strict prefix of the other → the longer text is the true sentence);
+    0.4 < sim <= 0.75 goes to the LLM arbiter; sim <= 0.4 is a weak match —
+    the ASR sentence keeps its own text and timing (uncertain) and consumes
+    NO slot, so decorative captions (sponsor cards, logos) can't eat real
+    sentences. Matched slots always use trunk timing (the cue clock beats
+    ASR's spread estimate) and are consumed so two sentences can't share one.
+    """
+    used: set[int] = set()
+    results: list[dict[str, Any]] = []
+    ambiguous: list[dict[str, Any]] = []
+
+    for seg in asr:
+        s_mid = (seg["start"] + seg["end"]) / 2
+        best_i, best_sim, best_cue = None, 0.0, None
+        for i, cue in enumerate(trunk):
+            if i in used:
+                continue
+            c_mid = (cue["start"] + cue["end"]) / 2
+            ov = min(seg["end"], cue["end"]) - max(seg["start"], cue["start"])
+            if abs(s_mid - c_mid) > 1.5 and ov <= 0.2:
+                continue
+            sim = _similarity(seg["text"], cue["text"])
+            if sim > best_sim:
+                best_sim, best_i, best_cue = sim, i, cue
+        if best_i is None or best_sim <= 0.4 or best_cue is None:
+            # weak match: keep ASR's own text & timing — never swallow a slot
+            results.append({**seg, "source": "asr", "uncertain": True})
+            continue
+        used.add(best_i)
+        cue = best_cue
+        asr_n, cue_n = _norm(seg["text"]), _norm(cue["text"])
+        timing = {"start": cue["start"], "end": cue["end"]}
+        src = cue.get("source", "OCR")
+        if sim > 0.75:
+            # strong agreement: caption text is human-authored, take it whole
+            results.append({**seg, **timing, "text": cue["text"], "source": src,
+                            "caption_translation": cue.get("caption_translation", ""),
+                            "uncertain": False})
+        elif asr_n and cue_n and asr_n.startswith(cue_n):
+            # caption caught mid-fade / summarizes — ASR is the full sentence
+            results.append({**seg, **timing, "text": seg["text"],
+                            "source": "asr", "uncertain": False})
+        elif cue_n and asr_n and cue_n.startswith(asr_n) and len(cue_n) > len(asr_n):
+            # ASR missed the tail, the burned caption carries it
+            results.append({**seg, **timing, "text": cue["text"], "source": src,
+                            "caption_translation": cue.get("caption_translation", ""),
+                            "uncertain": False})
+        else:
+            # genuinely ambiguous: hand it to the LLM arbiter (batched after
+            # the loop); till then keep ASR text, flagged. NOTE: the arbiter
+            # updates the result DICT OBJECT, not an index — `results` is
+            # re-sorted later, which would invalidate append-time indices.
+            slot = {**seg, **timing, "source": "asr", "uncertain": True}
+            ambiguous.append({
+                "asr": seg["text"],
+                "caption": cue["text"],
+                "slot": slot,
+                "seg": {**seg, **timing},
+                "sub_text": cue["text"],
+            })
+            results.append(slot)
+
     if ambiguous:
         _arbiter_resolve(ambiguous, results, cfg)
+    return results
 
-    # keep the caption-provided translation when a sentence carries one and
-    # re-derive lang from the final text (post-split / post-merge)
+
+def _finalize_results(
+    results: list[dict[str, Any]],
+    cfg: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Common tail for every fusion level: promote caption translations,
+    re-derive language from the final text, dedupe identical time+text
+    pairs, then canonicalize (sorted + overlaps resolved) so the A4 gate
+    never sees raw fusion residue."""
     for seg in results:
         ct = seg.pop("caption_translation", "") or ""
         if ct and not seg.get("translation"):
             seg["translation"] = ct
         seg["lang"] = detect_lang(seg["text"])
     results.sort(key=lambda x: x["start"])
-
     # defensive dedupe: identical time+text pairs would render as doubled
     # subtitle lines; any residue from the best-effort merge paths is junk
     seen: set[tuple[float, float, str]] = set()
@@ -534,10 +444,64 @@ def align(asr_segments: list[dict[str, Any]], embedded: list[dict[str, Any]],
             continue
         seen.add(key)
         deduped.append(seg)
-    # canonical form: sorted + overlaps resolved — the A4 gate must never
-    # see raw fusion residue again (canonicalize_timeline is the net for
-    # anything the per-branch source fixes above missed)
     return canonicalize_timeline(deduped)
+
+
+def fuse(
+    asr_segments: list[dict[str, Any]],
+    embedded: list[dict[str, Any]] | None,
+    ocr: list[dict[str, Any]] | None,
+    cfg: dict[str, Any] | None = None,
+    media_dur: float = 0.0,
+    embedded_trusted: bool | None = None,
+) -> list[dict[str, Any]]:
+    """Three-channel fusion, dispatched by how much the cue tracks can be
+    trusted (each level falls through to the next when it can't deliver):
+
+      L1 — embedded track passes ``embedded_trust``: cues ARE the sentences,
+           ASR only fills the holes (> 50% holes → fall through);
+      L2 — OCR/untrusted cues: cue sequence is the slot timeline, ASR snaps
+           onto slots (see ``_fuse_l2_ocr``);
+      L3 — no usable cues: pure ASR, fragments already merged.
+    """
+    # normalize + merge ASR fragments first
+    asr = merge_asr_fragments(asr_segments or [])
+    asr = [s for s in (split_long_segment(s) for s in asr) for s in s]
+
+    emb_cues = _prep_cues(embedded)
+    ocr_cues = _prep_cues(ocr)
+
+    # caption-only path: no ASR at all, cues ARE the timeline (accurate times)
+    if not asr:
+        results = []
+        for sub in (emb_cues or ocr_cues):
+            if _norm(sub["text"]):
+                results.append({
+                    "start": sub["start"],
+                    "end": sub["end"],
+                    "text": sub["text"],
+                    "lang": sub.get("lang") or "en",
+                    "source": sub.get("source", "embedded"),
+                    "caption_translation": sub.get("caption_translation", ""),
+                    "uncertain": False,
+                })
+        return _finalize_results(results, cfg)
+
+    if embedded_trusted is None:
+        embedded_trusted = embedded_trust(emb_cues, asr_count=len(asr),
+                                          media_dur=media_dur)
+
+    results: list[dict[str, Any]] | None = None
+    if embedded_trusted and emb_cues:
+        results = _fuse_l1_embedded(asr, emb_cues, cfg, media_dur)
+    if results is None:
+        trunk = ocr_cues or emb_cues
+        if trunk:
+            results = _fuse_l2_ocr(asr, trunk, cfg, media_dur)
+        else:
+            # L3: pure ASR — the transcript covers the whole audio
+            results = [{**s, "source": "asr", "uncertain": False} for s in asr]
+    return _finalize_results(results, cfg)
 
 
 def _arbiter_prompt(ambiguous: list[dict[str, Any]]) -> str:

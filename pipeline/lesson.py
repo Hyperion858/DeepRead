@@ -90,7 +90,19 @@ def chat_with_failover(
                 )
                 if r.status_code == 200:
                     note_model_result(prov.get("id", ""), model, True)
-                    return r.json()["choices"][0]["message"]["content"], model
+                    content = r.json()["choices"][0]["message"]["content"]
+                    # T36: one call record for the course log detail (model,
+                    # prompt head, token budget) — the full prompt stays here
+                    prompt_head = next(
+                        (str(m.get("content") or "")[:120]
+                         for m in messages if m.get("role") == "user"), "")
+                    log_list = cfg.get("_call_log")
+                    if isinstance(log_list, list):
+                        log_list.append({
+                            "stage": "chat", "model": model,
+                            "prompt_head": prompt_head, "max_tokens": max_tokens,
+                        })
+                    return content, model
                 err = f"chat API {model} -> {r.status_code}: {r.text[:200]}"
                 errors.append(err)
                 # mark, then keep walking the selected order

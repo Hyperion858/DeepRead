@@ -12,10 +12,9 @@ Symptoms observed on a real 12:40 video:
 
 Fixes under test:
   * transcribe.sanitize_segments drops/clamps off-timeline segments;
-  * _warp_asr_to_cues never spreads backwards and lays tail runs out
-    sequentially instead of dumping them onto one instant;
-  * the arbiter updates the result dict OBJECT, so sorting can't misroute it;
-  * align() dedupes identical time+text pairs.
+  * the arbiter updates the result dict OBJECT, so sorting can't misroute it
+    (L2 slot semantics — see test_fusion_levels.py for the level dispatch);
+  * fuse()'s finalize tail dedupes identical time+text pairs.
 
 Run:  python -m pytest tests/test_align_fusion.py -v
   or: python tests/test_align_fusion.py
@@ -72,49 +71,12 @@ def test_sanitize_clamps_and_drops_empty():
 
 
 # --------------------------------------------------------------------------
-# _warp_asr_to_cues: tail runs and inverted anchors
+# arbiter slot identity: sorting before the arbiter must not misroute writes
 # --------------------------------------------------------------------------
 
 def _seg(start, end, text):
     return {"start": start, "end": end, "text": text, "lang": "en", "source": "asr"}
 
-
-def test_warp_tail_run_spread_not_collapsed():
-    # 5 unmatched ASR segments after the last anchor used to all land on the
-    # anchor's end instant (identical times). They must now run sequentially.
-    asr = [_seg(100 + i * 3, 103 + i * 3, f"unmatched tail sentence number {i}") for i in range(5)]
-    asr.append(_seg(0, 2, "anchor me"))
-    cues = [{"start": 0.5, "end": 2.0, "text": "anchor me", "source": "ocr"}]
-    out = al._warp_asr_to_cues(asr, cues)
-    tail = [s for s in out if s["text"].startswith("unmatched")]
-    assert len(tail) == 5
-    starts = sorted(s["start"] for s in tail)
-    # distinct, strictly increasing, no negative
-    assert len(set(round(s["start"], 2) for s in tail)) == 5
-    assert starts[0] >= 0
-    assert all(b > a for a, b in zip(starts, starts[1:]))
-
-
-def test_warp_inverted_anchor_order_no_negative():
-    # anchor #1 (by asr order) is matched to a LATE cue, anchor #2 to an
-    # early one — the reflow between them used to go negative.
-    asr = [
-        _seg(0, 2, "first spoken line here"),
-        _seg(300, 302, "middle unmatched filler words"),
-        _seg(600, 602, "final spoken line here"),
-    ]
-    cues = [
-        {"start": 5.0, "end": 7.0, "text": "final spoken line here", "source": "ocr"},
-        {"start": 700.0, "end": 702.0, "text": "first spoken line here", "source": "ocr"},
-    ]
-    out = al._warp_asr_to_cues(asr, cues)
-    assert all(s["start"] >= 0 for s in out), out
-    assert all(s["end"] > s["start"] for s in out)
-
-
-# --------------------------------------------------------------------------
-# arbiter slot identity: sorting before the arbiter must not misroute writes
-# --------------------------------------------------------------------------
 
 class _FakeChat:
     """Monkeypatch target for pipeline.lesson.chat_with_failover."""
@@ -130,7 +92,7 @@ class _FakeChat:
 
 def test_arbiter_updates_right_sentence_after_sort():
     # three ASR sentences; the middle one is ambiguous vs the OCR cue
-    # (0.4 < sim <= 0.75). After align() the arbitrated text must replace
+    # (0.4 < sim <= 0.75). After fuse() the arbitrated text must replace
     # THAT sentence — once — with no duplicate or lost sentence.
     asr = [
         _seg(0, 4, "alpha beta gamma delta"),
@@ -146,7 +108,10 @@ def test_arbiter_updates_right_sentence_after_sort():
     orig = lesson_mod.chat_with_failover
     lesson_mod.chat_with_failover = fake
     try:
-        out = al.align([dict(s) for s in asr], cues, cfg={"chat_model": "stub"})
+        # T33: the ambiguous sentence now lives in the L2 path — the OCR cue
+        # is the trunk slot, the ASR sentence snaps onto it (0.4 < sim <= 0.75)
+        # and the arbiter verdict replaces THAT slot — once.
+        out = al.fuse([dict(s) for s in asr], [], cues, cfg={"chat_model": "stub"})
     finally:
         lesson_mod.chat_with_failover = orig
     texts = [s["text"] for s in out]
@@ -188,12 +153,14 @@ def test_arbiter_slot_is_inplace_identity():
 
 
 def test_align_dedupes_identical_time_and_text():
+    # terminal punctuation keeps merge_asr_fragments from joining the pair,
+    # so both copies reach _finalize_results — its dedupe must drop one
     asr = [
-        _seg(0, 4, "same words repeated here"),
-        _seg(0, 4, "same words repeated here"),   # exact duplicate pair
+        _seg(0, 4, "same words repeated here."),
+        _seg(0, 4, "same words repeated here."),   # exact duplicate pair
         _seg(20, 24, "different later sentence"),
     ]
-    out = al.align(asr, [])
+    out = al.fuse(asr, [], [])
     assert len(out) == 2
 
 
