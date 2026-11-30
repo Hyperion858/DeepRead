@@ -242,13 +242,14 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
   background: var(--panel); color: var(--ink-2); border-radius: 6px;
 }
 .sent .s-tools button:hover { color: var(--accent); border-color: var(--accent); }
-/* same actions inline inside cards / lists (生词卡, 表达, 长难句, 跟读) */
-.lcard .s-tools, .hs-card .s-tools, .sh-row .s-tools { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
-.lcard .s-tools button, .hs-card .s-tools button, .sh-row .s-tools button {
+.sent .s-tools button.s-del:hover { color: var(--red); border-color: var(--red); }
+/* same actions inline inside cards / lists (生词卡, 表达) */
+.lcard .s-tools, .hs-card .s-tools { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+.lcard .s-tools button, .hs-card .s-tools button {
   font-size: 11.5px; padding: 3px 9px; border: 1px solid var(--line);
   background: var(--panel); color: var(--ink-2); border-radius: 6px;
 }
-.lcard .s-tools button:hover, .hs-card .s-tools button:hover, .sh-row .s-tools button:hover {
+.lcard .s-tools button:hover, .hs-card .s-tools button:hover {
   color: var(--accent); border-color: var(--accent);
 }
 .s-editbox { margin-top: 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
@@ -794,16 +795,9 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
 .jump-btn:hover { background: var(--accent-hover); }
 .hs-snip { font-size: 11.5px; color: var(--ink-3); margin-left: 6px; }
 
-/* shadowing: same top-to-bottom card as 长难句 —
-   time → text → playback buttons → calibration */
-.sh-row {
-  display: flex; flex-direction: column; align-items: flex-start; gap: 4px; background: var(--panel);
-  border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; margin-bottom: 12px;
-}
-.sh-row .hs-orig { font-size: clamp(14px, 0.3vw + 12.5px, 16px); }
-.sh-row .sh-tip { font-size: 12px; color: var(--ink-2); }
-.sh-row .sh-btns { display: flex; gap: 6px; align-items: flex-start; margin-top: 4px; }
-.sh-row .hs-time { margin: 0 0 2px; }
+/* shadowing extra bits (the row itself is now a .sent block like 精读全文) */
+.sh-tip { font-size: 12px; color: var(--ink-2); margin-top: 3px; }
+.sh-btns { display: flex; gap: 6px; align-items: flex-start; margin-top: 4px; flex-wrap: wrap; }
 
 /* tables */
 .bk-table { width: 100%; border-collapse: collapse; font-size: clamp(12.5px, 0.2vw + 12px, 14px); }
@@ -1332,13 +1326,12 @@ input:focus, select:focus, textarea:focus {
 .speak-btn { min-height: 24px; }
 @media (pointer: coarse) {
   button, input, select, textarea,
-  .sent [data-cal], .sent [data-edit] { min-height: 44px; }
+  .sent [data-cal], .sent [data-edit], .sent [data-delsent] { min-height: 44px; }
 }
 
-/* 3. reading measure: the 精读 tab used to run the full width of the pane,
-   which is 150+ characters per line on a 2K display */
-#tab-panel[data-tab="read"] > .sent,
-.tab-panel[data-tab="read"] > .sent {
+/* 3. reading measure: one sentence-block width shared by 精读全文 / 长难句 /
+   跟读 (all render as `.sent` now), left-aligned */
+.tab-panel > .sent {
   max-width: var(--measure);
   margin-inline: 0;   /* left-aligned: no auto centering of the reading column */
 }

@@ -2724,6 +2724,7 @@ def get_course(cid: str, request: Request):
             "global_offset": cal.get("global_offset", 0.0),
             "overrides": cal.get("overrides", {}),
             "text_edits": cal.get("text_edits", {}),
+            "deleted_sentences": cal.get("deleted_sentences", []),
         },
     }
 
@@ -2773,6 +2774,7 @@ def get_calibration(cid: str, request: Request):
         "global_offset": cal.get("global_offset", 0.0),
         "overrides": cal.get("overrides", {}),      # sentenceId(str) -> {start, end}
         "text_edits": cal.get("text_edits", {}),    # sentenceId(str) -> corrected text
+        "deleted_sentences": cal.get("deleted_sentences", []),  # hidden sentence ids
     }
 
 
@@ -2788,6 +2790,7 @@ async def post_calibration(cid: str, request: Request):
         "global_offset": float(body.get("global_offset", 0.0)),
         "overrides": body.get("overrides", {}),
         "text_edits": body.get("text_edits", {}),   # manual sentence text corrections
+        "deleted_sentences": body.get("deleted_sentences", []),  # hidden sentence ids
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     write_json(_calibration_path(cid, user["id"]), cal)

@@ -693,10 +693,11 @@ function saveProgress() {
 
 function calibratedSentences() {
   const lesson = state.course?.lesson;
-  const cal = state.course?.calibration || { global_offset: 0, overrides: {}, text_edits: {} };
+  const cal = state.course?.calibration || { global_offset: 0, overrides: {}, text_edits: {}, deleted_sentences: [] };
   const off = parseFloat(cal.global_offset) || 0;
   const ovr = cal.overrides || {};
   const edits = cal.text_edits || {};
+  const hidden = new Set((cal.deleted_sentences || []).map(String));
   return (lesson?.sentences || []).map((s) => {
     const o = ovr[String(s.id)];
     return {
@@ -705,6 +706,7 @@ function calibratedSentences() {
       start: o ? o.start : s.start + off,
       end: o ? o.end : s.end + off,
       edited: edits[String(s.id)] !== undefined,
+      deleted: hidden.has(String(s.id)),             // hidden from every study tab
     };
   });
 }
@@ -717,6 +719,7 @@ async function saveCalibration() {
       global_offset: cal.global_offset,
       overrides: cal.overrides,
       text_edits: cal.text_edits || {},
+      deleted_sentences: cal.deleted_sentences || [],
     }),
   });
 }
@@ -976,10 +979,25 @@ function drawCoursePage() {
   // toolbar inside each tab reads activeId, and a TDZ ReferenceError there
   // aborts drawCoursePage (no highlight, no controls wired).
   let activeId = -1;
-  let follow = false;
+  let follow = true;   // 精读全文默认跟随播放自动滚动
 
   // ---- tabs ----
   const panels = { read: renderReadTab, cards: renderCardsTab, express: renderExpressTab, hard: renderHardTab, shadow: renderShadowTab };
+
+  // Switching tabs must start the new tab at its top. Desktop scrolls the
+  // .tab-panel itself; on phones the stacked layout scrolls .cp-body, whose
+  // offset otherwise carries over and drops the new tab mid-list.
+  function resetTabScroll() {
+    const panel = document.getElementById("tab-panel");
+    if (panel) panel.scrollTop = 0;
+    const cpBody = document.querySelector(".cp-body");
+    const tabs = document.querySelector(".tabs");
+    if (cpBody && tabs && cpBody.scrollHeight > cpBody.clientHeight + 4) {
+      const delta = tabs.getBoundingClientRect().top - cpBody.getBoundingClientRect().top;
+      if (delta < 0) cpBody.scrollTop += delta;   // pull the tab strip to the top
+    }
+  }
+
   document.querySelectorAll(".tabs button").forEach((btn) => {
     btn.onclick = () => {
       document.querySelectorAll(".tabs button").forEach((b) => b.classList.remove("active"));
@@ -988,6 +1006,7 @@ function drawCoursePage() {
       // drives the per-tab reading measure in styles.css (only 精读 is capped)
       document.getElementById("tab-panel").dataset.tab = state.tab;
       panels[state.tab]();
+      resetTabScroll();
     };
   });
   renderReadTab();
@@ -1018,6 +1037,9 @@ function drawCoursePage() {
   };
 
   const followBtn = document.getElementById("ctl-follow");
+  // reflect the default-on state (the markup ships with the off label)
+  followBtn.textContent = follow ? "跟随中" : "不跟随";
+  followBtn.classList.toggle("on", follow);
   followBtn.onclick = () => {
     follow = !follow;
     followBtn.textContent = follow ? "跟随中" : "不跟随";
@@ -1156,6 +1178,7 @@ function drawCoursePage() {
         <div class="s-tools">
           <button class="s-cal" data-cal="${sid}" title="设置这句的开始和结束时间">⏱ 校准此句</button>
           <button class="s-edit" data-edit="${sid}" title="手动修正这句的文字">✎ 修正文字</button>
+          <button class="s-del" data-delsent="${sid}" title="删除这句（从精读/长难句/跟读隐藏）">🗑 删除</button>
         </div>
         <div class="s-editbox" style="display:none">
           <textarea rows="2" placeholder="修正这句话的文本（合并拆错的句子、改错别字）">${esc(sentences[sid]?.text || "")}</textarea>
@@ -1167,9 +1190,34 @@ function drawCoursePage() {
       </div>`;
   }
 
+  async function hideSentence(sid) {
+    const cal = state.course.calibration;
+    if (!cal.deleted_sentences) cal.deleted_sentences = [];
+    if (!cal.deleted_sentences.map(String).includes(String(sid))) {
+      cal.deleted_sentences.push(sid);
+    }
+    try {
+      await saveCalibration();
+    } catch (e) {
+      toast("保存失败: " + e.message);
+      return;
+    }
+    const list = calibratedSentences();
+    sentences.splice(0, sentences.length, ...list);
+    panels[state.tab]();
+    toast(`第 ${sid + 1} 句已删除`);
+  }
+
   function wireSentenceActions(root) {
     root.querySelectorAll("[data-cal]").forEach((btn) => {
       btn.onclick = (e) => { e.stopPropagation(); calibrateSentence(+btn.dataset.cal); };
+    });
+    root.querySelectorAll("[data-delsent]").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const sid = +btn.dataset.delsent;
+        confirmDialog("删除此句", `确定删除第 ${sid + 1} 句？它会从精读全文、长难句和跟读中隐藏。`, () => hideSentence(sid));
+      };
     });
     root.querySelectorAll("[data-edit]").forEach((btn) => {
       btn.onclick = (e) => {
@@ -1195,7 +1243,8 @@ function drawCoursePage() {
 
   function renderReadTab() {
     const panel = document.getElementById("tab-panel");
-    panel.innerHTML = sentences.map((s) => {
+    const visible = sentences.filter((s) => !s.deleted);
+    panel.innerHTML = visible.length ? visible.map((s) => {
       const read = state.progress.read.includes(s.id);
       const flags = [];
       if (s.edited) flags.push(`<span class="s-flags flag-embedded" title="已手动修正">✎ 已修正</span>`);
@@ -1211,7 +1260,7 @@ function drawCoursePage() {
         ${s.grammar ? `<div class="s-grammar">语法: ${esc(s.grammar)}</div>` : ""}
         ${sentenceActionsHtml(s.id)}
       </div>`;
-    }).join("");
+    }).join("") : `<div class="panel-empty">所有句子都已删除</div>`;
 
     panel.querySelectorAll(".sent").forEach((el) => {
       el.onclick = (e) => {
@@ -1334,21 +1383,34 @@ function drawCoursePage() {
 
   function renderHardTab() {
     const panel = document.getElementById("tab-panel");
-    const hs = lesson.hardSentences || [];
+    const hs = (lesson.hardSentences || []).filter((h) => {
+      const s = sentences[h.sentenceId];
+      return s && !s.deleted;
+    });
     if (!hs.length) { panel.innerHTML = `<div class="panel-empty">本课程暂无长难句拆解</div>`; return; }
+    // Same sentence-row markup as 精读全文: time → text → translation → notes →
+    // play → calibrate/delete, so the three study tabs feel like one reader.
     panel.innerHTML = hs.map((h) => {
       const s = sentences[h.sentenceId] || {};
+      const read = state.progress.read.includes(h.sentenceId);
       return `
-      <div class="hs-card">
-        ${s.start !== undefined ? `<div class="hs-time">⏱ ${fmtTime(s.start)} → ${fmtTime(s.end)}</div>` : ""}
-        <div class="hs-orig">${markVocab(s.text || "", "en", vocabIndex)}</div>
+      <div class="sent" data-idx="${h.sentenceId}">
+        <span class="s-time">${fmtTime(s.start)} → ${fmtTime(s.end)}${read ? " ✓" : ""}</span>
+        <div class="s-text" lang="en">${markVocab(s.text || "", "en", vocabIndex)}</div>
         ${s.translation ? `<div class="s-trans">${esc(s.translation)}</div>` : ""}
-        <div class="hs-structure">结构: ${esc(h.structure || "")}</div>
-        <div class="hs-breakdown">${esc(h.breakdown || "")}</div>
+        <div class="s-grammar">结构: ${esc(h.structure || "")}</div>
+        ${h.breakdown ? `<div class="s-trans">${esc(h.breakdown)}</div>` : ""}
         <div class="hs-jump"><a class="jump jump-btn" data-sid="${h.sentenceId}" href="#">▶ 播放原句</a></div>
-        ${sentences[h.sentenceId] ? sentenceActionsHtml(h.sentenceId) : ""}
+        ${sentenceActionsHtml(h.sentenceId)}
       </div>`;
     }).join("");
+    panel.querySelectorAll(".sent").forEach((el) => {
+      el.onclick = (e) => {
+        if (e.target.closest(".jump") || e.target.closest(".s-actions")) return;
+        const sent = sentences[+el.dataset.idx];
+        window.__playRange(sent.start, sent.end);
+      };
+    });
     panel.querySelectorAll(".jump").forEach((a) => {
       a.onclick = (e) => {
         e.preventDefault();
@@ -1364,18 +1426,22 @@ function drawCoursePage() {
 
   function renderShadowTab() {
     const panel = document.getElementById("tab-panel");
-    const sh = (lesson.shadowing || []).filter((s) => sentences[s.sentenceId]);
+    const sh = (lesson.shadowing || []).filter((s) => {
+      const sent = sentences[s.sentenceId];
+      return sent && !sent.deleted;
+    });
     if (!sh.length) { panel.innerHTML = `<div class="panel-empty">本课程暂无跟读数据</div>`; return; }
     panel.innerHTML = `
     <div class="sh-hint" style="margin-bottom:12px;color:var(--ink-2);font-size:13px">
       🔁 A-B 循环 + 0.75x 慢速播放 → 暂停 → 影子跟读
     </div>` + sh.map((s) => {
       const sent = sentences[s.sentenceId];
-      // same top-to-bottom order as 长难句: 时间线 → 文字 → 播放按钮 → 校准按钮
+      const read = state.progress.read.includes(s.sentenceId);
+      // Same sentence-row markup as 精读全文 / 长难句.
       return `
-      <div class="sh-row">
-        <div class="hs-time">⏱ ${fmtTime(sent.start)} → ${fmtTime(sent.end)}</div>
-        <div class="hs-orig">${esc(sent.text)}</div>
+      <div class="sent" data-idx="${s.sentenceId}">
+        <span class="s-time">${fmtTime(sent.start)} → ${fmtTime(sent.end)}${read ? " ✓" : ""}</span>
+        <div class="s-text" lang="en">${markVocab(sent.text, "en", vocabIndex)}</div>
         ${s.tip ? `<div class="sh-tip">${esc(s.tip)}</div>` : ""}
         <div class="hs-jump sh-btns">
           <button class="jump-btn" data-play="${s.sentenceId}">▶ 原速</button>
@@ -1387,13 +1453,14 @@ function drawCoursePage() {
     }).join("");
 
     panel.querySelectorAll("[data-play]").forEach((b) => {
-      b.onclick = () => window.__playRange(sentences[+b.dataset.play].start, sentences[+b.dataset.play].end);
+      b.onclick = (e) => { e.stopPropagation(); window.__playRange(sentences[+b.dataset.play].start, sentences[+b.dataset.play].end); };
     });
     panel.querySelectorAll("[data-slow]").forEach((b) => {
-      b.onclick = () => window.__playRange(sentences[+b.dataset.slow].start, sentences[+b.dataset.slow].end, 0.75);
+      b.onclick = (e) => { e.stopPropagation(); window.__playRange(sentences[+b.dataset.slow].start, sentences[+b.dataset.slow].end, 0.75); };
     });
     panel.querySelectorAll("[data-ab]").forEach((b) => {
-      b.onclick = () => {
+      b.onclick = (e) => {
+        e.stopPropagation();
         const s = sentences[+b.dataset.ab];
         state.abLoop = { a: s.start, b: s.end };
         document.getElementById("ctl-ab").textContent = "循环中";
@@ -1677,7 +1744,9 @@ function openShareDialog(cid, title) {
         api(`/api/users`),
       ]);
       grantees = (g.grantees || []).map((x) => x.user_id);
-      allUsers = u.users || [];
+      // never list the current user: the backend rejects self-sharing, and an
+      // unticked self row was the obvious bug in the first picker version
+      allUsers = (u.users || []).filter((x) => x.id !== state.user?.id);
       render();
     } catch (err) {
       listEl.innerHTML = `<div class="share-empty">加载失败：${esc(err.message)}</div>`;
@@ -3497,9 +3566,12 @@ function findSentenceAt(t, sentences) {
   // Sentences are contiguous (end_i === start_i+1), so a "+0.5s tail" must not
   // win over a sentence that has already started — otherwise the highlight
   // lags one sentence behind for the first half second of every line.
+  // Deleted (hidden) sentences are skipped but keep their array index, so the
+  // caller's `sentences[idx]` lookup still resolves.
   let last = null;
   for (let i = 0; i < sentences.length; i++) {
     const s = sentences[i];
+    if (s.deleted) continue;
     if (s.start > t) break;
     last = i;
     if (t < s.end) return i;
@@ -3507,8 +3579,8 @@ function findSentenceAt(t, sentences) {
   if (last === null) return null;
   // Inside a short pause after a sentence: keep the highlight there.
   if (t - sentences[last].end <= 0.5) return last;
-  const lastIdx = sentences.length - 1;
-  return lastIdx >= 0 && t >= sentences[lastIdx].end ? lastIdx : null;
+  const hasLater = sentences.slice(last + 1).some((s) => !s.deleted);
+  return !hasLater && t >= sentences[last].end ? last : null;
 }
 
 function shuffle(arr) {
