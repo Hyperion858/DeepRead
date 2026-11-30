@@ -263,6 +263,18 @@ def resplit_for_subtitles(
     return out
 
 
+def resplit_for_reading(sentences: list[str], part_dur: float) -> list[str]:
+    """Split only genuinely oversized text into reading units.
+
+    A reading unit is a sentence / short paragraph, not a subtitle line:
+    ``~12 s`` or ``~180 chars``.  The earlier subtitle-sized budget (~7 s /
+    30 chars) turned one spoken sentence into several rows and made the
+    lesson hard to read.
+    """
+    return resplit_for_subtitles(
+        sentences, part_dur, max_sec=12.0, max_chars=180)
+
+
 def _pause_positions(stretches: list[tuple[float, float]]) -> list[float]:
     """Candidate boundary positions from silence stretches.
 
@@ -479,9 +491,9 @@ def align_to_speech(
     speech = speech_spans(part_dur, stretches) if stretches else []
     total_speech = sum(e - s for s, e in speech)
 
-    # subtitle-length budgeting should use speech density, not wall density,
+    # reading-length budgeting should use speech density, not wall density,
     # or non-speech stretches shrink the per-line char budget and over-split
-    sentences = resplit_for_subtitles(
+    sentences = resplit_for_reading(
         sentences, total_speech if total_speech > 0 else part_dur
     )
     if not sentences:

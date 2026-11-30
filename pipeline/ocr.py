@@ -769,9 +769,31 @@ def extract_frames(media_path: Path, workdir: Path,
     return sorted(frames_dir.glob("f*.jpg"))
 
 
+_THINK_TAG_RE = re.compile(r"</?think[^>]*>", re.I)
+
+# Whole lines a vision model sometimes emits instead of on-screen text.  They
+# are the model talking about the frame, or a channel/event label, never
+# dialogue.  Dropping them before flattening avoids feeding junk cues into
+# fusion (live TED run: "plaintext", "</think:...>-empty-", "图中没有字幕",
+# "TEDx Northwestern").
+_META_OCR_LINE_RES = [
+    re.compile(r"^```.*$"),
+    re.compile(r"^(?:plaintext|text|output)\s*[:：]?\s*$", re.I),
+    re.compile(r"^[-–—*_\s]*empty[-–—*_\s]*$", re.I),
+    re.compile(r"^(?:图中)?(?:没有|无|未见)(?:任何)?字幕.*$"),
+    re.compile(r"^(?:no|without)\s+(?:visible\s+)?(?:subtitles?|captions?)[.!]?$", re.I),
+    re.compile(r"^tedx\s+[\w&.'-]+(?:\s+[\w&.'-]+){0,2}$", re.I),
+]
+
+
+def _is_meta_ocr_line(line: str) -> bool:
+    s = line.strip()
+    return bool(s) and any(p.match(s) for p in _META_OCR_LINE_RES)
+
+
 def clean_ocr_text(s: str) -> str:
     """Vision models sometimes wrap the caption in JSON or labels; keep just the caption."""
-    s = (s or "").strip()
+    s = _THINK_TAG_RE.sub("", s or "").strip()
     if not s:
         return ""
     # {"subtitle": "..."} / {"text": "..."} wrappers
@@ -780,14 +802,17 @@ def clean_ocr_text(s: str) -> str:
         s = m.group(1)
     else:
         # ```json fences, subtitle:/字幕: labels
-        s = re.sub(r"^```(?:json)?\s*|```\s*$", "", s.strip(), flags=re.M | re.I).strip()
+        s = re.sub(r"^```[a-zA-Z]*\s*|```\s*$", "", s.strip(), flags=re.M | re.I).strip()
         m = re.search(r"^(?:subtitle|字幕|caption|text)\s*[:：]\s*(.+)$", s, re.S | re.I)
         if m:
             s = m.group(1).strip()
+    s = re.sub(r"^(?:plaintext|text|output)\s*[:：]\s*", "", s, flags=re.I)
     # The prompt asks for one output line per on-screen line, so a bilingual
-    # frame arrives as two lines. Downstream (cue merging, bilingual splitting)
-    # works on a single string; the words and their order are what matter.
-    s = re.sub(r"[ \t]*\r?\n+[ \t]*", " ", s)
+    # frame arrives as two lines.  Drop meta lines, then flatten: downstream
+    # (cue merging, bilingual splitting) works on a single string; the words
+    # and their order are what matter.
+    lines = [ln.strip() for ln in re.split(r"\r?\n", s)]
+    s = " ".join(ln for ln in lines if ln and not _is_meta_ocr_line(ln))
     return re.sub(r"[ \t]{2,}", " ", s).strip().strip('"').strip()
 
 
@@ -1005,6 +1030,11 @@ _REFUSAL_PATTERNS = [
     re.compile(r"按照要求应输出空字符串"),
     re.compile(r"图中的文字(均)?不属于"),
     re.compile(r"不属于(说话)?字幕"),
+    # model/tool wrappers and "no caption" meta answers
+    re.compile(r"^\s*(?:plaintext|text|output)\s*$", re.I),
+    re.compile(r"^\s*[-–—*_\s]*empty[-–—*_\s]*$", re.I),
+    re.compile(r"(?:图中)?(?:没有|无|未见)(?:任何)?字幕"),
+    re.compile(r"^tedx\s+\w+(?:\s+\w+){0,3}\s*$", re.I),
     re.compile(r"(i'm sorry|i am sorry|i cannot|i can't)[^.]{0,40}(assist|help|transcribe|provide)",
                re.I),
 ]

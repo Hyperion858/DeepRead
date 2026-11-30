@@ -269,32 +269,74 @@ def canonicalize_timeline(
     return out
 
 
-def merge_asr_fragments(segments: list[dict[str, Any]], max_dur: float = 8.0, max_chars: int = 200) -> list[dict[str, Any]]:
+_TERMINAL_RE = re.compile(r"[.。?!…]\s*$")
+_COMMA_END_RE = re.compile(r"[,，、;；:：]\s*$")
+
+
+def _speech_gap(prev: dict[str, Any], nxt: dict[str, Any]) -> float:
+    """Silence between the last speech interval of ``prev`` and the first of
+    ``nxt``.  Falls back to the sentence spans when no word data exists."""
+    prev_end = max((end for _start, end in _speech_of(prev)),
+                   default=float(prev["end"]))
+    next_start = min((start for start, _end in _speech_of(nxt)),
+                     default=float(nxt["start"]))
+    return max(0.0, next_start - prev_end)
+
+
+def _word_count(text: str) -> int:
+    """English words or CJK characters — a rough reading-length unit."""
+    return len(re.findall(
+        r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*|[一-鿿]", text))
+
+
+def merge_asr_fragments(segments: list[dict[str, Any]],
+                        max_dur: float = 8.0,
+                        max_chars: int = 240) -> list[dict[str, Any]]:
     """Merge consecutive same-language ASR fragments into readable sentences.
 
-    Heuristics: break after terminal punctuation; otherwise pack until
-    duration/char limits. Language switches always force a break.
+    ASR fragments are often split at a comma ("Don in your opinion," /
+    "how much money do you make?"), which must stay one reading unit.  A
+    comma is therefore *not* a sentence end; a real terminal mark or a long
+    silence is.  The duration/char budgets are reading-sized, not
+    subtitle-sized — subtitle wrapping happens later (if at all).
     """
     merged: list[dict[str, Any]] = []
     buf: dict[str, Any] | None = None
     for seg in segments:
-        text = seg["text"]
+        text = str(seg.get("text") or "").strip()
+        if not text:
+            continue
         if buf is None:
             buf = dict(seg)
             continue
         same_lang = buf["lang"] == seg["lang"]
         dur = seg["end"] - buf["start"]
+        gap = _speech_gap(buf, seg)
+        buf_words = _word_count(buf["text"])
+        combined_words = buf_words + _word_count(text)
+        buf_text = buf["text"].strip()
+        comma_end = bool(_COMMA_END_RE.search(buf_text))
+        # A comma-ended or very short fragment is a piece of a sentence, and
+        # may be joined across a slightly longer window.  Two complete
+        # 6+ word ASR sentences keep the original 8 s ceiling.
+        fragment_like = comma_end or min(buf_words, _word_count(text)) <= 4
+        dur_limit = max(max_dur, 12.0) if fragment_like else max_dur
         can_merge = (
             same_lang
-            and dur <= max_dur
+            and dur <= dur_limit
             and len(buf["text"]) + len(text) <= max_chars
-            and not re.search(r"[.。?!?!，,]$", buf["text"].strip())
+            and not _TERMINAL_RE.search(buf_text)
+            and gap <= 0.9
         )
+        if can_merge and comma_end:
+            # A comma is a clause boundary: merge across a short breath, but
+            # not across a pause that is really a turn/sentence boundary.
+            can_merge = gap <= 0.6 and combined_words <= 40
         if can_merge:
             joiner = "" if buf["text"].endswith(("'", "-")) else " "
             if buf["lang"] == "zh":
                 joiner = ""
-            buf["text"] = buf["text"] + joiner + text
+            buf["text"] = buf["text"].rstrip() + joiner + text
             buf["end"] = seg["end"]
             # keep every word interval of both halves — the union is the
             # merged sentence's real speech evidence
@@ -309,7 +351,7 @@ def merge_asr_fragments(segments: list[dict[str, Any]], max_dur: float = 8.0, ma
     return merged
 
 
-def split_long_segment(seg: dict[str, Any], max_chars: int = 120) -> list[dict[str, Any]]:
+def split_long_segment(seg: dict[str, Any], max_chars: int = 220) -> list[dict[str, Any]]:
     """Split very long segments (e.g. plain-text fallback covering minutes)
     into roughly even sub-segments so the reading pane stays usable."""
     text = seg["text"]
@@ -705,6 +747,7 @@ def _fuse_asr_anchored(
             "slot": results[best_i],
             "seg": {**seg, "caption_translation": cue.get("caption_translation", "")},
             "sub_text": cue["text"],
+            "rescue": True,
         })
 
     # Tighten slots whose sentence span far outruns its own words. Tencent
@@ -865,57 +908,122 @@ def _arbiter_prompt(ambiguous: list[dict[str, Any]]) -> str:
     )
 
 
+# Small chunks keep one huge prompt (and its JSON reply) within the model's
+# completion budget.  A single 65-item call at max_tokens=4000 used to die on
+# reasoning models and silently leave every ambiguity unresolved.
+_ARBITER_CHUNK = 20
+_ARBITER_MAX_TOKENS = 8000
+
+
+def _arbiter_fallback(a: dict[str, Any]) -> str:
+    """Deterministic verdict when the LLM cannot answer.
+
+    The common failure is the tail of a sentence: ASR says
+    "... and eat." while the caption says "... and eat healthily".  Prefer
+    the side that is a plausible completion of the other; otherwise keep ASR
+    (the timeline owner) rather than inventing text.
+    """
+    asr = str(a.get("asr") or "").strip()
+    caption = str(a.get("caption") or "").strip()
+    if not caption:
+        return asr
+    if not asr:
+        return caption
+    # A rescue entry means the caption sits deep inside the ASR sentence's
+    # spoken words: the recogniser heard something, the caption says what was
+    # actually said.  Without an LLM verdict, the caption is the better text.
+    if a.get("rescue"):
+        return caption
+    an, cn = _norm(asr), _norm(caption)
+    if an and cn.startswith(an) and len(cn) >= len(an) + 2:
+        return caption
+    if an and cn and an.startswith(cn):
+        return asr
+    if re.search(r"[A-Za-z]", asr) and re.search(r"[A-Za-z]", caption):
+        a_words = re.findall(r"[a-z0-9']+", asr.lower())
+        c_words = re.findall(r"[a-z0-9']+", caption.lower())
+        if (len(c_words) > len(a_words)
+                and all(w in c_words for w in a_words)
+                and _similarity(asr, caption) >= 0.45):
+            return caption
+    return asr
+
+
+def _apply_arbiter_text(a: dict[str, Any], text: str) -> None:
+    slot = a["slot"]
+    # base = the slot AS IT IS NOW (its span may have been tightened to word
+    # coverage); never resurrect the original wide sentence span from a["seg"]
+    base = {key: value for key, value in slot.items() if key != "speech"}
+    slot.clear()
+    slot.update({
+        **base,
+        "text": text,
+        "source": "arbitrated",
+        "uncertain": False,
+        "caption_translation": a["seg"].get("caption_translation", ""),
+    })
+
+
 def _arbiter_resolve(ambiguous: list[dict[str, Any]], results: list[dict[str, Any]],
                      cfg: dict[str, Any] | None = None) -> None:
-    """Merge ASR/caption for ambiguous sentences via one chat call (best-effort)."""
-    if not cfg:
+    """Merge ASR/caption for ambiguous sentences via chunked chat calls.
+
+    Every item ends up resolved one way or another: a valid LLM verdict wins;
+    a chunk that fails (empty reply, timeout, bad JSON) falls back to
+    ``_arbiter_fallback``.  A failed call must never silently leave the
+    pre-arbitration ASR text in place — that is how "eat healthily" was lost.
+    """
+    if not cfg or not ambiguous:
         return
     try:
         from pipeline.lesson import chat_with_failover, _extract_json
     except ImportError:
         return
-    prompt = _arbiter_prompt(ambiguous)
-    try:
-        with httpx.Client(timeout=httpx.Timeout(connect=15, read=120, write=30, pool=15)) as client:
-            reply, _used = chat_with_failover(cfg, [{"role": "user", "content": prompt}],
-                                              max_tokens=4000, temperature=0)
-    except Exception:  # noqa: BLE001 — arbiter is opportunistic; keep pre-arbitration text
-        return
-    try:
-        parsed = _extract_json(reply)
-        if not isinstance(parsed, list):
-            return
-        for item in parsed:
-            try:
-                k = int(item.get("id"))
-                text = str(item.get("text") or "").strip()
-            except (ValueError, TypeError, AttributeError):
-                continue
-            if not text or k < 0 or k >= len(ambiguous):
-                continue
-            a = ambiguous[k]
+    llm_count = 0
+    fallback_count = 0
+    for offset in range(0, len(ambiguous), _ARBITER_CHUNK):
+        chunk = ambiguous[offset:offset + _ARBITER_CHUNK]
+        verdicts: dict[int, str] = {}
+        try:
+            reply, _used = chat_with_failover(
+                cfg, [{"role": "user", "content": _arbiter_prompt(chunk)}],
+                max_tokens=_ARBITER_MAX_TOKENS, temperature=0)
+            parsed = _extract_json(reply)
+            if isinstance(parsed, list):
+                for item in parsed:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        k = int(item.get("id"))
+                        text = str(item.get("text") or "").strip()
+                    except (ValueError, TypeError):
+                        continue
+                    if text and 0 <= k < len(chunk):
+                        verdicts[k] = text
+        except Exception:  # noqa: BLE001 — fall back per item below
+            verdicts = {}
+
+        for k, a in enumerate(chunk):
+            text = verdicts.get(k, "")
             # sanity: the arbiter shouldn't invent new content. Compare with
             # BOTH sides — rescue entries exist precisely because the ASR
             # text is a mishearing, so a correct verdict may share almost
             # nothing with it while matching the caption closely.
-            merged = max(_similarity(text, a["asr"]),
-                         _similarity(text, a["caption"]))
-            if merged >= 0.3:
-                slot = a["slot"]
-                # base = the slot AS IT IS NOW (its span may have been
-                # tightened to word coverage); never resurrect the original
-                # wide sentence span from a["seg"]
-                base = {k: v for k, v in slot.items() if k != "speech"}
-                slot.clear()
-                slot.update({
-                    **base,
-                    "text": text,
-                    "source": "arbitrated",
-                    "uncertain": False,
-                    "caption_translation": a["seg"].get("caption_translation", ""),
-                })
-    except Exception:  # noqa: BLE001
-        return
+            if text and max(_similarity(text, a["asr"]),
+                            _similarity(text, a["caption"])) >= 0.3:
+                _apply_arbiter_text(a, text)
+                llm_count += 1
+                continue
+            fallback = _arbiter_fallback(a)
+            if fallback and fallback != str(a["asr"]).strip():
+                _apply_arbiter_text(a, fallback)
+                fallback_count += 1
+
+    stats = (cfg or {}).get("_fuse_stats")
+    if isinstance(stats, dict):
+        stats["arbiter_total"] = len(ambiguous)
+        stats["arbiter_llm"] = llm_count
+        stats["arbiter_fallback"] = fallback_count
 
 
 def _blob_prompt(cases: list[dict[str, Any]],

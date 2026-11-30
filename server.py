@@ -1237,6 +1237,12 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
                           f"中位偏差 {float(_fuse.get('drift') or 0):+.1f}s，"
                           f"未确定 {_fuse.get('uncertain', 0)} 句",
                           course_id=cid)
+            if _fuse.get("arbiter_total"):
+                log_event("runtime",
+                          f"歧义仲裁：共 {_fuse['arbiter_total']} 句，"
+                          f"LLM 判定 {_fuse.get('arbiter_llm', 0)} 句，"
+                          f"规则兜底 {_fuse.get('arbiter_fallback', 0)} 句",
+                          course_id=cid)
             # T36: fused summary carries the channel output + per-call API
             # records as structured detail (frontend renders it in a dialog)
             append_runlog(cid, {

@@ -39,6 +39,68 @@ def _is_model_dead(err_text: str) -> bool:
     return any(m in low for m in _MODEL_DEAD_MARKERS)
 
 
+# A reply that hits these finish reasons is incomplete.  Empty content is also
+# a failure: reasoning models (e.g. hy4flash-free) can consume the whole
+# completion budget on `reasoning_content` and return "" with
+# finish_reason="length".  Treating that as a valid answer silently disables
+# every downstream LLM step (arbitration, translation, lesson generation).
+_CHAT_REJECT_FINISH = ("length", "content_filter")
+
+
+def _message_text(message: dict[str, Any]) -> str:
+    """Extract text from an OpenAI-compatible message content (str or parts)."""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                parts.append(part["text"])
+        return "".join(parts).strip()
+    return ""
+
+
+def _inspect_chat_reply(data: Any) -> tuple[str, str]:
+    """Return (content, problem).  A non-empty problem means the reply must not
+    be accepted.  Diagnostics include finish_reason, reasoning length and
+    completion token count so the course log explains *why* a model failed."""
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not choices:
+        return "", "响应没有 choices"
+    choice = choices[0] or {}
+    message = choice.get("message") or {}
+    content = _message_text(message)
+    finish = str(choice.get("finish_reason") or "")
+    usage = data.get("usage") or {}
+    reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
+    if not content:
+        bits = [f"finish_reason={finish or 'unknown'}"]
+        if reasoning:
+            bits.append(f"reasoning={len(str(reasoning))}字符")
+        if usage:
+            bits.append(f"completion_tokens={usage.get('completion_tokens', '?')}")
+        return "", "空内容(" + ", ".join(bits) + ")"
+    if finish in _CHAT_REJECT_FINISH:
+        return "", f"回复被截断(finish_reason={finish})"
+    return content, ""
+
+
+def _record_chat_call(cfg: dict[str, Any], model: str,
+                      messages: list[dict[str, Any]], max_tokens: int) -> None:
+    """One call record for the course log detail (model, prompt head, budget).
+    The full prompt stays in memory, never in the log."""
+    prompt_head = next(
+        (str(m.get("content") or "")[:120]
+         for m in messages if m.get("role") == "user"), "")
+    log_list = cfg.get("_call_log")
+    if isinstance(log_list, list):
+        log_list.append({
+            "stage": "chat", "model": model,
+            "prompt_head": prompt_head, "max_tokens": max_tokens,
+        })
+
+
 def chat_with_failover(
     cfg: dict[str, Any],
     messages: list[dict[str, Any]],
@@ -76,20 +138,45 @@ def chat_with_failover(
                     timeout=600,
                 )
                 if r.status_code == 200:
-                    note_model_result(prov.get("id", ""), model, True)
-                    content = r.json()["choices"][0]["message"]["content"]
-                    # T36: one call record for the course log detail (model,
-                    # prompt head, token budget) — the full prompt stays here
-                    prompt_head = next(
-                        (str(m.get("content") or "")[:120]
-                         for m in messages if m.get("role") == "user"), "")
-                    log_list = cfg.get("_call_log")
-                    if isinstance(log_list, list):
-                        log_list.append({
-                            "stage": "chat", "model": model,
-                            "prompt_head": prompt_head, "max_tokens": max_tokens,
-                        })
-                    return content, model
+                    content, problem = _inspect_chat_reply(r.json())
+                    if not problem:
+                        note_model_result(prov.get("id", ""), model, True)
+                        _record_chat_call(cfg, model, messages, max_tokens)
+                        return content, model
+
+                    # Empty/truncated replies are usually a budget problem, not
+                    # a broken model: retry once with a larger completion
+                    # budget before failing over.
+                    errors.append(f"chat API {model} -> {problem}")
+                    retry_tokens = min(16000, max(max_tokens * 2, 8000))
+                    if (problem.startswith(("空内容", "回复被截断"))
+                            and retry_tokens > max_tokens):
+                        try:
+                            r = client.post(
+                                f"{base}/chat/completions",
+                                headers={"Authorization": f"Bearer {key}"},
+                                json={
+                                    "model": model,
+                                    "messages": messages,
+                                    "max_tokens": retry_tokens,
+                                    "temperature": temperature,
+                                },
+                                timeout=600,
+                            )
+                            if r.status_code == 200:
+                                content, problem2 = _inspect_chat_reply(r.json())
+                                if not problem2:
+                                    note_model_result(prov.get("id", ""), model, True)
+                                    _record_chat_call(cfg, model, messages,
+                                                      retry_tokens)
+                                    return content, model
+                                problem = f"{problem}; 重试{retry_tokens}: {problem2}"
+                                errors.append(f"chat API {model} -> {problem}")
+                        except Exception as exc:  # noqa: BLE001
+                            problem = f"{problem}; 重试异常: {exc}"
+                            errors.append(f"chat API {model} -> {problem}")
+                    note_model_result(prov.get("id", ""), model, False, problem)
+                    continue
                 err = f"chat API {model} -> {r.status_code}: {r.text[:200]}"
                 errors.append(err)
                 # mark, then keep walking the selected order
@@ -340,11 +427,42 @@ def _lang_violation(src_text: str, out_text: str) -> str | None:
     return None
 
 
+def _translation_problem(src_text: str, out_text: str) -> str | None:
+    """Reject an unusable translation before it reaches the lesson.
+
+    Empty output and wrong-language output are failures; a caption-provided
+    translation is validated with the same rule, because a bilingual subtitle
+    can carry an untranslated or mis-paired line.
+    """
+    out = (out_text or "").strip()
+    if not out:
+        return "空译文"
+    reason = _lang_violation(src_text, out)
+    if reason:
+        return reason
+    if detect_lang(src_text) == "en" and len(out) > max(120, len(src_text) * 5):
+        return "译文异常膨胀"
+    return None
+
+
+def _translation_context(segments: list[dict[str, Any]],
+                         chunk: list[tuple[int, dict[str, Any]]]) -> str:
+    """Two sentences on each side of a batch, for disambiguation only."""
+    if not chunk:
+        return ""
+    first, last = chunk[0][0], chunk[-1][0]
+    around = segments[max(0, first - 2):first] + segments[last + 1:last + 3]
+    lines = [f"- {str(s.get('text') or '').strip()}"
+             for s in around if str(s.get("text") or "").strip()]
+    return "\n".join(lines)[:1200]
+
+
 def _translate_batch(
     batch: list[tuple[int, dict[str, Any]]],
     cfg: dict[str, Any],
     client: httpx.Client,
     should_cancel: Callable[[], bool] | None = None,
+    context: str = "",
 ) -> dict[int, str]:
     """Translate one batch with the sequential-array protocol (A3).
 
@@ -367,11 +485,19 @@ def _translate_batch(
     """
     n = len(batch)
     lines = [f"{k + 1}. {s['text']}" for k, (_, s) in enumerate(batch)]
+    context_block = (
+        "上下文（仅供理解，不要翻译，也不要出现在输出里）：\n"
+        + context.strip() + "\n\n"
+    ) if context.strip() else ""
     prompt = (
         f"你是专业字幕翻译。下面是 {n} 句视频文本（已按播放顺序编号 1-{n}）。逐句翻译："
-        "英文句子翻译成简体中文，中文句子翻译成英文；专有名词保留原文。\n"
+        "英文句子翻译成简体中文，中文句子翻译成英文。\n"
+        "翻译要求：结合上下文，译文要通顺、自然、口语化；国家、城市、常见机构/公司/组织"
+        "使用通行中文译名（如 China→中国、England→英格兰、European Chamber→欧洲商会），"
+        "只有确实没有通行译名的人名、品牌、专业术语才保留原文。\n"
         f"输出严格 JSON：一个恰好 {n} 个字符串的 JSON 数组，第 i 项是第 i 句的译文。"
         "顺序必须与输入完全一致；不要输出编号、注释或任何其他内容。\n\n"
+        + context_block
         + "\n".join(lines)
     )
     base_messages: list[dict[str, str]] = [{"role": "user", "content": prompt}]
@@ -415,15 +541,13 @@ def _translate_batch(
         # translations are re-translated in a smaller batch, good ones kept
         bad: list[tuple[int, str]] = []     # (position, reason)
         for k, ((gi, seg), txt) in enumerate(zip(batch, texts)):
-            if not txt.strip():
-                bad.append((k, "空译文"))
-                continue
-            reason = _lang_violation(seg["text"], txt)
+            reason = _translation_problem(seg["text"], txt)
             if reason:
                 bad.append((k, reason))
         if bad:
             sub = _translate_batch(
-                [batch[k] for k, _ in bad], cfg, client, should_cancel
+                [batch[k] for k, _ in bad], cfg, client, should_cancel,
+                context=context,
             )
             result = {
                 batch[k][0]: texts[k].strip()
@@ -438,8 +562,10 @@ def _translate_batch(
         return {}          # terminal failure: these sentences stay untranslated
     mid = n // 2
     out: dict[int, str] = {}
-    out.update(_translate_batch(batch[:mid], cfg, client, should_cancel))
-    out.update(_translate_batch(batch[mid:], cfg, client, should_cancel))
+    out.update(_translate_batch(batch[:mid], cfg, client, should_cancel,
+                                context=context))
+    out.update(_translate_batch(batch[mid:], cfg, client, should_cancel,
+                                context=context))
     return out
 
 
@@ -460,11 +586,13 @@ def translate_segments(
     retries with error feedback, and recursive halving on persistent failure.
     """
     translations: dict[int, str] = {}
-    # prefill with caption translations; only the rest go to the LLM
+    # Prefill with caption translations, but validate them: a bilingual
+    # subtitle can be mis-paired or untranslated.  Invalid entries go to the
+    # LLM like any other sentence.
     todo: list[tuple[int, dict[str, Any]]] = []
     for i, s in enumerate(segments):
         pre = (s.get("translation") or "").strip()
-        if pre:
+        if pre and _translation_problem(str(s.get("text") or ""), pre) is None:
             translations[i] = pre
         else:
             todo.append((i, s))
@@ -475,8 +603,10 @@ def translate_segments(
         if should_cancel and should_cancel():
             raise PipelineCancelled()
         chunk = chunks[ci]
+        context = _translation_context(segments, chunk)
         with httpx.Client() as client:
-            result = _translate_batch(chunk, cfg, client, should_cancel)
+            result = _translate_batch(chunk, cfg, client, should_cancel,
+                                      context=context)
         for gi, txt in result.items():
             txt = (txt or "").strip()
             if txt:
@@ -520,6 +650,77 @@ LESSON_SCHEMA_HINT = """{
 }"""
 
 
+SHADOW_GAP_SEC = 120.0
+
+
+def _shadow_candidate(seg: dict[str, Any]) -> bool:
+    text = str(seg.get("text") or "").strip()
+    if not text or seg.get("lang") != "en":
+        return False
+    words = len(re.findall(
+        r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*", text))
+    return 5 <= words <= 30
+
+
+def _shadow_tip(seg: dict[str, Any]) -> str:
+    if str(seg.get("text") or "").rstrip().endswith("?"):
+        return "注意疑问句的升调；先慢速跟读，再恢复原速。"
+    return "先听原句，再模仿重音、停顿与连读；先慢速跟读，再恢复原速。"
+
+
+def _ensure_shadowing_coverage(
+    segments: list[dict[str, Any]],
+    entries: list[dict[str, Any]],
+    target_gap: float = SHADOW_GAP_SEC,
+) -> list[dict[str, Any]]:
+    """Keep every part of the video in the shadowing tab.
+
+    The lesson model tends to pick 5-10 sentences, leaving minutes blank.
+    Existing picks are kept; whenever a gap between picks (or before the
+    first / after the last) exceeds ``target_gap`` a suitable English
+    sentence near the middle of that gap is added with a generic tip.
+    """
+    if not segments:
+        return []
+    clean: list[dict[str, Any]] = []
+    used: set[int] = set()
+    for item in entries or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            sid = int(item.get("sentenceId"))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= sid < len(segments) and sid not in used:
+            used.add(sid)
+            clean.append({**item, "sentenceId": sid})
+    total = max(float(s.get("end") or 0.0) for s in segments)
+    anchors = sorted(float(segments[e["sentenceId"]].get("start") or 0.0)
+                     for e in clean)
+    candidates = [i for i, s in enumerate(segments) if _shadow_candidate(s)]
+    if not candidates:
+        return clean
+
+    while True:
+        bounds = [0.0] + anchors + [total]
+        gaps = [(bounds[j + 1] - bounds[j], bounds[j], bounds[j + 1])
+                for j in range(len(bounds) - 1)]
+        gap, left, right = max(gaps)
+        if gap <= target_gap:
+            break
+        mid = (left + right) / 2
+        pool = [i for i in candidates
+                if i not in used and left <= float(segments[i]["start"]) < right]
+        if not pool:
+            break
+        pick = min(pool, key=lambda i: abs(float(segments[i]["start"]) - mid))
+        used.add(pick)
+        clean.append({"sentenceId": pick, "tip": _shadow_tip(segments[pick])})
+        anchors = sorted(anchors + [float(segments[pick]["start"])])
+    clean.sort(key=lambda e: float(segments[e["sentenceId"]].get("start") or 0.0))
+    return clean
+
+
 def generate_lesson(
     segments: list[dict[str, Any]],
     cfg: dict[str, Any],
@@ -553,7 +754,7 @@ def generate_lesson(
         "4. expressions 挑采访中的口语表达、习语、地道用法 5~10 个。\n"
         "5. domain 挑职业/行业相关术语（本素材如涉及律师、法律、签证、职场等）。\n"
         "6. culture 挑 3~6 个文化背景点（如教育体系、执业资格、国家地区相关）。\n"
-        "7. shadowing 挑 5~10 个适合跟读模仿的句子给语音提示。\n"
+        "7. shadowing 覆盖整个视频时间线：每 1~2 分钟至少挑 1 个适合跟读模仿的句子（总共通常 8~20 个），给语音提示。\n"
         "8. 全部解释用简体中文，例子保留英文原文。\n\n"
         "逐句文本：\n" + full_text
     )
@@ -576,6 +777,9 @@ def generate_lesson(
         if lesson is None:
             lesson = {"vocabulary": [], "grammar": [], "hardSentences": [], "expressions": [],
                       "domain": [], "culture": [], "shadowing": [], "_error": "精讲生成失败，仅保留翻译"}
+
+    lesson["shadowing"] = _ensure_shadowing_coverage(
+        segments, lesson.get("shadowing") or [])
 
     # merge translations into segments-shaped payload for the frontend
     sent = []
