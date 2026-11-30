@@ -731,6 +731,24 @@ def _load_calibration(cid: str, uid: str) -> dict[str, Any]:
     return cal
 
 
+# ---- deleted sentences (course-wide, not per user) -------------------------
+# This file is the single source of truth for hidden sentences. It is kept at
+# course level so every learner sees the same list, and every entry carries a
+# snapshot (text/start/end) so the restore dialog can show what was removed
+# even after the lesson is regenerated. Deleting never touches lesson.json.
+_DELETED_LOCK = threading.Lock()
+
+
+def _deleted_path(cid: str) -> Path:
+    return course_dir(cid) / "deleted_sentences.json"
+
+
+def _load_deleted(cid: str) -> list[dict[str, Any]]:
+    data = read_json(_deleted_path(cid), {}) or {}
+    items = data.get("items")
+    return items if isinstance(items, list) else []
+
+
 def read_json(path: Path, default: Any = None) -> Any:
     if not path.exists():
         return default
@@ -1246,6 +1264,10 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
                 should_cancel=lambda: bool(job and job.cancelled),
             )
             write_json(cdir / "lesson.json", lesson)
+            # a freshly generated lesson has new sentence ids; old deletions
+            # would point at the wrong rows, so a regenerate resets the list
+            with _DELETED_LOCK:
+                write_json(_deleted_path(cid), {"items": []})
 
             # keep the probed media duration — it is the playback clock the
             # frontend uses; summing sentence durations double-counts overlaps
@@ -2720,11 +2742,11 @@ def get_course(cid: str, request: Request):
         "status": status,
         "source": read_json(cdir / "source.json") or {},
         "lesson": read_json(cdir / "lesson.json") or {},
+        "deleted_sentences": _load_deleted(cid),
         "calibration": {
             "global_offset": cal.get("global_offset", 0.0),
             "overrides": cal.get("overrides", {}),
             "text_edits": cal.get("text_edits", {}),
-            "deleted_sentences": cal.get("deleted_sentences", []),
         },
     }
 
@@ -2774,7 +2796,6 @@ def get_calibration(cid: str, request: Request):
         "global_offset": cal.get("global_offset", 0.0),
         "overrides": cal.get("overrides", {}),      # sentenceId(str) -> {start, end}
         "text_edits": cal.get("text_edits", {}),    # sentenceId(str) -> corrected text
-        "deleted_sentences": cal.get("deleted_sentences", []),  # hidden sentence ids
     }
 
 
@@ -2790,11 +2811,70 @@ async def post_calibration(cid: str, request: Request):
         "global_offset": float(body.get("global_offset", 0.0)),
         "overrides": body.get("overrides", {}),
         "text_edits": body.get("text_edits", {}),   # manual sentence text corrections
-        "deleted_sentences": body.get("deleted_sentences", []),  # hidden sentence ids
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     write_json(_calibration_path(cid, user["id"]), cal)
     return {"ok": True}
+
+
+# ---------------------------------------------------------------- API: sentence delete/restore
+# Deletion is course-wide (every learner sees it) and reversible. It only
+# reads lesson.json for the snapshot and never rewrites the lesson/source.
+
+@app.post("/api/courses/{cid}/sentences/{sid}/delete")
+async def delete_sentence(cid: str, sid: str, request: Request):
+    user = _user(request)
+    if not auth.can_view_course(user, cid):
+        raise HTTPException(403, "无权访问该课程")
+    cdir = course_dir(cid)
+    if not cdir.exists():
+        raise HTTPException(404, "课程不存在")
+    lesson = read_json(cdir / "lesson.json", {}) or {}
+    sentence = next(
+        (s for s in lesson.get("sentences", []) if str(s.get("id")) == str(sid)), None)
+    if sentence is None:
+        raise HTTPException(404, "句子不存在")
+    with _DELETED_LOCK:
+        items = _load_deleted(cid)
+        if not any(str(x.get("id")) == str(sid) for x in items):
+            items.append({
+                "id": sentence.get("id"),
+                "text": sentence.get("text", ""),
+                "start": sentence.get("start", 0),
+                "end": sentence.get("end", 0),
+                "deleted_at": datetime.now(timezone.utc).isoformat(),
+                "deleted_by": user["username"],
+            })
+            write_json(_deleted_path(cid), {"items": items})
+    log_event("action", f"删除句子 #{sid}", course_id=cid)
+    return {"ok": True, "deleted_sentences": items}
+
+
+@app.post("/api/courses/{cid}/sentences/{sid}/restore")
+def restore_sentence(cid: str, sid: str, request: Request):
+    user = _user(request)
+    if not auth.can_view_course(user, cid):
+        raise HTTPException(403, "无权访问该课程")
+    if not course_dir(cid).exists():
+        raise HTTPException(404, "课程不存在")
+    with _DELETED_LOCK:
+        items = [x for x in _load_deleted(cid) if str(x.get("id")) != str(sid)]
+        write_json(_deleted_path(cid), {"items": items})
+    log_event("action", f"恢复句子 #{sid}", course_id=cid)
+    return {"ok": True, "deleted_sentences": items}
+
+
+@app.post("/api/courses/{cid}/sentences/restore-all")
+def restore_all_sentences(cid: str, request: Request):
+    user = _user(request)
+    if not auth.can_view_course(user, cid):
+        raise HTTPException(403, "无权访问该课程")
+    if not course_dir(cid).exists():
+        raise HTTPException(404, "课程不存在")
+    with _DELETED_LOCK:
+        write_json(_deleted_path(cid), {"items": []})
+    log_event("action", "恢复全部已删除句子", course_id=cid)
+    return {"ok": True, "deleted_sentences": []}
 
 
 # ---------------------------------------------------------------- API: progress

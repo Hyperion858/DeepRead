@@ -1,8 +1,9 @@
-"""Per-sentence deletion is stored in the per-user calibration file.
+"""Course-wide sentence deletion + restore.
 
-The reader's 🗑 button hides a sentence from 精读全文 / 长难句 / 跟读; that
-choice must survive a page reload (GET /api/courses/{cid}) and be readable via
-the calibration endpoint. Deletion is per-user, like offsets and text edits.
+Deletion lives in courses/<cid>/deleted_sentences.json (not per-user
+calibration), records a snapshot of each removed sentence, and can be undone
+one-by-one or all at once. Any user who can view the course may delete, by
+design (no owner/admin gate).
 """
 from __future__ import annotations
 
@@ -32,33 +33,83 @@ def env(app_api, tmp_path, monkeypatch):
         {"id": 2, "start": 2.0, "end": 3.0, "text": "third", "lang": "en"},
     ]})
     _write_json(cdir / "source.json", {"segments": []})
-    return client, cdir
+    return client, server, cdir
 
 
-def test_deleted_sentences_round_trip(env):
-    client, _cdir = env
+def test_delete_is_course_wide_and_records_snapshot(env):
+    client, _server, cdir = env
 
-    resp = client.post(f"/api/courses/{CID}/calibration", json={
-        "global_offset": 0, "overrides": {}, "text_edits": {},
-        "deleted_sentences": [1],
-    })
+    resp = client.post(f"/api/courses/{CID}/sentences/1/delete")
     assert resp.status_code == 200, resp.text
+    items = resp.json()["deleted_sentences"]
+    assert [x["id"] for x in items] == [1]
+    assert items[0]["text"] == "junk"          # snapshot for the restore list
+    assert items[0]["start"] == 1.0 and items[0]["end"] == 2.0
 
-    # the course-load payload the study page actually reads
+    # persisted to the course-level file, and read back by the course payload
+    on_disk = json.loads((cdir / "deleted_sentences.json").read_text(encoding="utf-8"))
+    assert [x["id"] for x in on_disk["items"]] == [1]
     course = client.get(f"/api/courses/{CID}").json()
-    assert course["calibration"]["deleted_sentences"] == [1]
-
-    # and the dedicated endpoint
-    cal = client.get(f"/api/courses/{CID}/calibration").json()
-    assert cal["deleted_sentences"] == [1]
+    assert [x["id"] for x in course["deleted_sentences"]] == [1]
 
 
-def test_calibration_without_deleted_key_defaults_empty(env):
-    client, _cdir = env
+def test_delete_is_idempotent(env):
+    client, _server, _cdir = env
 
-    client.post(f"/api/courses/{CID}/calibration", json={
-        "global_offset": 0, "overrides": {}, "text_edits": {},
-    })
+    client.post(f"/api/courses/{CID}/sentences/1/delete")
+    resp = client.post(f"/api/courses/{CID}/sentences/1/delete")
 
+    assert resp.status_code == 200
+    assert [x["id"] for x in resp.json()["deleted_sentences"]] == [1]
+
+
+def test_restore_one(env):
+    client, _server, _cdir = env
+    client.post(f"/api/courses/{CID}/sentences/1/delete")
+    client.post(f"/api/courses/{CID}/sentences/2/delete")
+
+    resp = client.post(f"/api/courses/{CID}/sentences/1/restore")
+
+    assert resp.status_code == 200
+    assert [x["id"] for x in resp.json()["deleted_sentences"]] == [2]
+
+
+def test_restore_all_resets_to_default(env):
+    client, _server, _cdir = env
+    client.post(f"/api/courses/{CID}/sentences/0/delete")
+    client.post(f"/api/courses/{CID}/sentences/1/delete")
+
+    resp = client.post(f"/api/courses/{CID}/sentences/restore-all")
+
+    assert resp.status_code == 200
+    assert resp.json()["deleted_sentences"] == []
     course = client.get(f"/api/courses/{CID}").json()
-    assert course["calibration"]["deleted_sentences"] == []
+    assert course["deleted_sentences"] == []
+
+
+def test_delete_unknown_sentence_404(env):
+    client, _server, _cdir = env
+
+    resp = client.post(f"/api/courses/{CID}/sentences/99/delete")
+
+    assert resp.status_code == 404
+
+
+def test_viewer_can_delete_without_manage_permission(env):
+    """Deletion is deliberately not owner/admin-gated: a shared (read-only)
+    learner may delete too."""
+    client, server, _cdir = env
+    import db
+    assert client.post("/api/admin/users", json={
+        "username": "del_learner", "password": "pw-123456", "role": "user",
+    }).status_code == 200
+    learner = db.get_user_by_name("del_learner")
+    db.grant_course(CID, learner["id"])
+    assert client.post("/api/auth/login", json={
+        "username": "del_learner", "password": "pw-123456",
+    }).status_code == 200
+
+    resp = client.post(f"/api/courses/{CID}/sentences/1/delete")
+
+    assert resp.status_code == 200, resp.text
+    assert [x["id"] for x in resp.json()["deleted_sentences"]] == [1]

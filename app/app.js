@@ -693,11 +693,12 @@ function saveProgress() {
 
 function calibratedSentences() {
   const lesson = state.course?.lesson;
-  const cal = state.course?.calibration || { global_offset: 0, overrides: {}, text_edits: {}, deleted_sentences: [] };
+  const cal = state.course?.calibration || { global_offset: 0, overrides: {}, text_edits: {} };
   const off = parseFloat(cal.global_offset) || 0;
   const ovr = cal.overrides || {};
   const edits = cal.text_edits || {};
-  const hidden = new Set((cal.deleted_sentences || []).map(String));
+  // deleted_sentences is course-wide (not per-user), returned by GET /courses/{id}
+  const hidden = new Set((state.course?.deleted_sentences || []).map((x) => String(x.id)));
   return (lesson?.sentences || []).map((s) => {
     const o = ovr[String(s.id)];
     return {
@@ -706,7 +707,7 @@ function calibratedSentences() {
       start: o ? o.start : s.start + off,
       end: o ? o.end : s.end + off,
       edited: edits[String(s.id)] !== undefined,
-      deleted: hidden.has(String(s.id)),             // hidden from every study tab
+      deleted: hidden.has(String(s.id)),             // hidden course-wide
     };
   });
 }
@@ -719,7 +720,6 @@ async function saveCalibration() {
       global_offset: cal.global_offset,
       overrides: cal.overrides,
       text_edits: cal.text_edits || {},
-      deleted_sentences: cal.deleted_sentences || [],
     }),
   });
 }
@@ -893,6 +893,7 @@ function drawCoursePage() {
     <div class="cp-top">
       <a class="back" href="#/courses">←</a>
       <div class="cp-title">${esc(meta.title)}</div>
+      <button id="ctl-deleted" class="deleted-link" hidden title="查看/恢复已删除的句子">🗑 已删除 <span id="deleted-n">0</span></button>
       <a href="#/courses" class="cp-home" title="返回课程库">📚</a>
     </div>
     <div class="cp-body">
@@ -1003,12 +1004,21 @@ function drawCoursePage() {
       document.querySelectorAll(".tabs button").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.tab = btn.dataset.tab;
-      // drives the per-tab reading measure in styles.css (only 精读 is capped)
+      // tab key is kept on the panel for any per-tab CSS hooks
       document.getElementById("tab-panel").dataset.tab = state.tab;
       panels[state.tab]();
       resetTabScroll();
     };
   });
+  const deletedBtn = document.getElementById("ctl-deleted");
+  const deletedN = document.getElementById("deleted-n");
+  function updateDeletedBtn() {
+    const n = (state.course.deleted_sentences || []).length;
+    if (deletedBtn) deletedBtn.hidden = n === 0;
+    if (deletedN) deletedN.textContent = n;
+  }
+  if (deletedBtn) deletedBtn.onclick = () => openDeletedDialog();
+  updateDeletedBtn();
   renderReadTab();
 
   // ---- playback sync ----
@@ -1190,22 +1200,90 @@ function drawCoursePage() {
       </div>`;
   }
 
-  async function hideSentence(sid) {
-    const cal = state.course.calibration;
-    if (!cal.deleted_sentences) cal.deleted_sentences = [];
-    if (!cal.deleted_sentences.map(String).includes(String(sid))) {
-      cal.deleted_sentences.push(sid);
-    }
-    try {
-      await saveCalibration();
-    } catch (e) {
-      toast("保存失败: " + e.message);
-      return;
-    }
+  async function applyDeletedResult(res) {
+    state.course.deleted_sentences = res.deleted_sentences || [];
     const list = calibratedSentences();
     sentences.splice(0, sentences.length, ...list);
     panels[state.tab]();
-    toast(`第 ${sid + 1} 句已删除`);
+    updateDeletedBtn();
+  }
+
+  async function deleteSentenceGlobal(sid) {
+    try {
+      const res = await api(`/api/courses/${state.course.meta.id}/sentences/${sid}/delete`,
+                            { method: "POST" });
+      await applyDeletedResult(res);
+      toast(`第 ${sid + 1} 句已删除`);
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
+  async function restoreSentenceGlobal(sid) {
+    try {
+      const res = await api(`/api/courses/${state.course.meta.id}/sentences/${sid}/restore`,
+                            { method: "POST" });
+      await applyDeletedResult(res);
+      toast("已恢复");
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
+  async function restoreAllSentences() {
+    try {
+      const res = await api(`/api/courses/${state.course.meta.id}/sentences/restore-all`,
+                            { method: "POST" });
+      await applyDeletedResult(res);
+      toast("已全部恢复默认");
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
+  function openDeletedDialog() {
+    const renderDialog = () => {
+      document.querySelectorAll(".cal-overlay").forEach((el) => el.remove());
+      const items = (state.course.deleted_sentences || [])
+        .slice().sort((a, b) => Number(a.id) - Number(b.id));
+      const overlay = document.createElement("div");
+      overlay.className = "cal-overlay";
+      overlay.innerHTML = `
+        <div class="cal-panel share-panel" style="width:min(560px,94%)">
+          <div class="cal-head"><b>已删除的句子</b><button class="cal-close" title="关闭">✕</button></div>
+          <div class="share-hint">删除是全局的：所有用户都看不到这些句子。可单独恢复，也可全部恢复默认。</div>
+          <div class="deleted-list">
+            ${items.length ? items.map((it) => `
+              <div class="deleted-item">
+                <div class="deleted-meta">⏱ ${fmtTime(it.start)} → ${fmtTime(it.end)}</div>
+                <div class="deleted-text">${esc(it.text || "")}</div>
+                <button class="deleted-restore" data-restore="${esc(it.id)}">恢复</button>
+              </div>`).join("") : `<div class="panel-empty">没有已删除的句子</div>`}
+          </div>
+          <div class="form-actions" style="margin-top:14px">
+            <button class="primary deleted-restore-all" ${items.length ? "" : "disabled"}>全部恢复默认</button>
+            <button class="cal-close" style="flex-shrink:0">关闭</button>
+          </div>
+        </div>`;
+      overlay.addEventListener("click", (e) => {
+        if (e.target === overlay || e.target.closest(".cal-close")) overlay.remove();
+      });
+      overlay.querySelectorAll("[data-restore]").forEach((btn) => {
+        btn.onclick = async () => {
+          await restoreSentenceGlobal(btn.dataset.restore);
+          if (!(state.course.deleted_sentences || []).length) { overlay.remove(); return; }
+          renderDialog();
+        };
+      });
+      const all = overlay.querySelector(".deleted-restore-all");
+      if (all && !all.disabled) all.onclick = async () => {
+        await restoreAllSentences();
+        overlay.remove();
+      };
+      document.body.appendChild(overlay);
+      wireDialog(overlay, "已删除的句子");
+    };
+    renderDialog();
   }
 
   function wireSentenceActions(root) {
@@ -1216,7 +1294,7 @@ function drawCoursePage() {
       btn.onclick = (e) => {
         e.stopPropagation();
         const sid = +btn.dataset.delsent;
-        confirmDialog("删除此句", `确定删除第 ${sid + 1} 句？它会从精读全文、长难句和跟读中隐藏。`, () => hideSentence(sid));
+        confirmDialog("删除此句", `确定删除第 ${sid + 1} 句？所有用户都将看不到它，可在「🗑 已删除」里恢复。`, () => deleteSentenceGlobal(sid));
       };
     });
     root.querySelectorAll("[data-edit]").forEach((btn) => {

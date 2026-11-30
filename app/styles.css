@@ -14,7 +14,6 @@
   --green: #15703a;        /* 3.3:1 -> 4.7:1 */
   --amber: #92400e;        /* 3.2:1 -> 6.6:1 */
   --red: #b91c1c;          /* 4.4:1 -> 6.0:1 */
-  --measure: 67ch;
   --radius: 12px;
   --radius-sm: 8px;
   --shadow: 0 1px 3px rgba(72, 58, 36, .07), 0 1px 2px rgba(72, 58, 36, .04);
@@ -638,6 +637,12 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
 .cp-top .back { border: none; background: none; font-size: 18px; color: var(--ink-2); padding: 4px 8px; text-decoration: none; }
 .cp-title { font-weight: 600; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .cp-home { text-decoration: none; font-size: 16px; }
+/* course-wide deleted-sentences entry point in the top bar */
+.cp-top .deleted-link {
+  flex-shrink: 0; border: 1px solid var(--line); background: var(--panel);
+  color: var(--ink-2); font-size: 12px; padding: 4px 10px; border-radius: 7px; cursor: pointer;
+}
+.cp-top .deleted-link:hover { color: var(--red); border-color: var(--red); }
 .cp-body { display: flex; flex: 1; overflow: hidden; min-height: 0; }
 .cp-left {
   width: clamp(340px, 44%, 640px); display: flex; flex-direction: column;
@@ -754,6 +759,21 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
 .share-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .share-dis { font-size: 11.5px; color: var(--ink-3); flex-shrink: 0; }
 .share-empty { font-size: 13px; color: var(--ink-3); padding: 10px 2px; }
+
+/* deleted-sentence restore dialog */
+.deleted-list { margin-top: 14px; max-height: 46vh; overflow-y: auto; }
+.deleted-item {
+  position: relative; border: 1px solid var(--line); border-radius: 8px;
+  padding: 8px 92px 8px 10px; margin-bottom: 6px; background: var(--panel);
+}
+.deleted-meta { font-size: 11px; color: var(--ink-3); font-family: ui-monospace, monospace; }
+.deleted-text { font-size: 13.5px; margin-top: 2px; word-break: break-word; }
+.deleted-restore {
+  position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
+  border: 1px solid var(--line); background: var(--panel); color: var(--accent);
+  font-size: 12px; padding: 3px 10px; border-radius: 6px; cursor: pointer;
+}
+.deleted-restore:hover { border-color: var(--accent); background: var(--accent-soft); }
 
 /* failed / cancelled generation card */
 .gen-fail {
@@ -1329,11 +1349,11 @@ input:focus, select:focus, textarea:focus {
   .sent [data-cal], .sent [data-edit], .sent [data-delsent] { min-height: 44px; }
 }
 
-/* 3. reading measure: one sentence-block width shared by 精读全文 / 长难句 /
-   跟读 (all render as `.sent` now), left-aligned */
+/* 3. sentence blocks fill the reading pane (no fixed measure, no right-side
+   blank); the three study tabs share the same full-width row */
 .tab-panel > .sent {
-  max-width: var(--measure);
-  margin-inline: 0;   /* left-aligned: no auto centering of the reading column */
+  max-width: none;
+  margin-inline: 0;
 }
 
 /* 4. English body text gets a reading face and a 16px floor (was 15px at
