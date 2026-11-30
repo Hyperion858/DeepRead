@@ -782,7 +782,13 @@ _META_OCR_LINE_RES = [
     re.compile(r"^[-–—*_\s]*empty[-–—*_\s]*$", re.I),
     re.compile(r"^(?:图中)?(?:没有|无|未见)(?:任何)?字幕.*$"),
     re.compile(r"^(?:no|without)\s+(?:visible\s+)?(?:subtitles?|captions?)[.!]?$", re.I),
-    re.compile(r"^tedx\s+[\w&.'-]+(?:\s+[\w&.'-]+){0,2}$", re.I),
+    # vision-model boilerplate that is not an image label but its own answer:
+    # "空字符串" / "图中的字幕文字为空字符串。" were 17 of 20 cues on a live run
+    re.compile(r"^空字符串[。.!！]?$"),
+    re.compile(r"^.*(?:字幕|文字|文本|内容)(?:文字|文本|内容)?(?:均|都)?为?空字符串.*$"),
+    re.compile(r"^.*(?:没有学会回答|无法回答这个问题|乐意为你提供帮助).*$"),
+    # watermark without the space ("TEDxNorthwesternU" from a live run)
+    re.compile(r"^tedx\s*[\w&.'-]+(?:\s+[\w&.'-]+){0,2}$", re.I),
 ]
 
 
@@ -1034,7 +1040,9 @@ _REFUSAL_PATTERNS = [
     re.compile(r"^\s*(?:plaintext|text|output)\s*$", re.I),
     re.compile(r"^\s*[-–—*_\s]*empty[-–—*_\s]*$", re.I),
     re.compile(r"(?:图中)?(?:没有|无|未见)(?:任何)?字幕"),
-    re.compile(r"^tedx\s+\w+(?:\s+\w+){0,3}\s*$", re.I),
+    re.compile(r"空字符串"),
+    re.compile(r"(?:没有学会回答|无法回答这个问题|乐意为你提供帮助)"),
+    re.compile(r"^tedx\s*\w+(?:\s+\w+){0,3}\s*$", re.I),
     re.compile(r"(i'm sorry|i am sorry|i cannot|i can't)[^.]{0,40}(assist|help|transcribe|provide)",
                re.I),
 ]

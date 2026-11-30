@@ -287,12 +287,19 @@ def test_ocr_meta_lines_are_dropped():
     assert ocr.clean_ocr_text("</think:6124c78e>-empty-") == ""
     assert ocr.clean_ocr_text("图中没有字幕") == ""
     assert ocr.clean_ocr_text("TEDx Northwestern") == ""
+    assert ocr.clean_ocr_text("TEDxNorthwesternU") == ""
+    assert ocr.clean_ocr_text("空字符串") == ""
+    assert ocr.clean_ocr_text("图中的字幕文字为空字符串。") == ""
     assert ocr.clean_ocr_text("plaintext\nHello there.") == "Hello there."
 
 
 def test_ocr_meta_answers_are_refusals_but_real_captions_survive():
     assert ocr.is_model_refusal("图中没有字幕")
     assert ocr.is_model_refusal("TEDx Northwestern")
+    assert ocr.is_model_refusal("TEDxNorthwesternU")
+    assert ocr.is_model_refusal("空字符串")
+    assert ocr.is_model_refusal(
+        "抱歉，我还没有学会回答这个问题。如果你有其他问题，我非常乐意为你提供帮助。")
     assert not ocr.is_model_refusal(
         "I work for the national union of students.")
 
