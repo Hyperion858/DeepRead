@@ -148,19 +148,81 @@ function renderLogin(message = "") {
   clearInterval(state.pollTimer);
   $app.innerHTML = `
     <div class="login-wrap">
-      <form class="login-card" id="login-form">
-        <div class="login-logo"><b>Deep<span>Read</span></b></div>
-        <div class="login-sub">英语精读工坊 · 请登录</div>
-        ${message ? `<div class="login-msg">${esc(message)}</div>` : ""}
-        <input type="text" id="login-user" placeholder="用户名" autocomplete="username" required>
-        <input type="password" id="login-pass" placeholder="密码" autocomplete="current-password" required>
-        <button type="submit" class="primary">登录</button>
-      </form>
+      <div class="login-shell">
+        <aside class="login-brand">
+          <div class="lb-logo">Deep<span>Read</span></div>
+          <p class="lb-tag">把一段英文视频，变成可以逐句精读的课程。</p>
+          <ul class="lb-points">
+            <li>
+              <span class="lb-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 7h11M3 12h8M3 17h11"/><path d="M17 9v9M14.5 15.5 17 18l2.5-2.5"/></svg></span>
+              <div><b>三通道取词</b><span>转写、内嵌字幕、画面 OCR 自动融合对齐</span></div>
+            </li>
+            <li>
+              <span class="lb-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 5h6.5v14H4zM13.5 5H20v14h-6.5z"/><path d="M4 19h16"/></svg></span>
+              <div><b>逐句对照</b><span>原文、译文、语法点同屏，点击即跳转播放</span></div>
+            </li>
+            <li>
+              <span class="lb-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4h9l5 5v11H5z"/><path d="M14 4v5h5"/><path d="M8.5 13h7M8.5 16.5h4"/></svg></span>
+              <div><b>生词与跟读</b><span>生词卡、长难句拆解、原声跟读一次到位</span></div>
+            </li>
+          </ul>
+          <div class="lb-foot">本地部署 · 课程与素材不出内网</div>
+        </aside>
+        <form class="login-card" id="login-form">
+          <div class="lc-head">
+            <h1>登录</h1>
+            <p>英语精读工坊</p>
+          </div>
+          <div class="login-msg" id="login-msg" role="status" aria-live="polite"${message ? "" : " hidden"}>${esc(message)}</div>
+          <div class="lc-field">
+            <label for="login-user">用户名</label>
+            <div class="lc-input">
+              <svg class="lc-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.6"/><path d="M4.5 20.5c0-3.9 3.4-6 7.5-6s7.5 2.1 7.5 6"/></svg>
+              <input type="text" id="login-user" placeholder="请输入用户名" autocomplete="username" required>
+            </div>
+          </div>
+          <div class="lc-field">
+            <label for="login-pass">密码</label>
+            <div class="lc-input">
+              <svg class="lc-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="4.5" y="10" width="15" height="10" rx="2.4"/><path d="M8.2 10V7.4a3.8 3.8 0 0 1 7.6 0V10"/></svg>
+              <input type="password" id="login-pass" placeholder="请输入密码" autocomplete="current-password" required>
+              <button type="button" class="lc-eye" id="login-eye" aria-label="显示密码" aria-pressed="false">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.4 12S6 5.6 12 5.6 21.6 12 21.6 12 18 18.4 12 18.4 2.4 12 2.4 12z"/><circle cx="12" cy="12" r="2.8"/></svg>
+              </button>
+            </div>
+          </div>
+          <button type="submit" class="primary lc-submit">登录</button>
+          <p class="lc-hint">首次登录请使用管理员分配的账号</p>
+        </form>
+      </div>
     </div>`;
+
+  const msgEl = document.getElementById("login-msg");
+  const passEl = document.getElementById("login-pass");
+
+  // A failed attempt used to re-render the whole page, wiping whatever the user
+  // had typed. Now the error is patched into the live region instead.
+  const showError = (text) => {
+    msgEl.textContent = text;
+    msgEl.hidden = false;
+    passEl.focus();
+    passEl.select();
+  };
+
+  const eye = document.getElementById("login-eye");
+  eye.onclick = () => {
+    const reveal = passEl.type === "password";
+    passEl.type = reveal ? "text" : "password";
+    eye.setAttribute("aria-pressed", String(reveal));
+    eye.setAttribute("aria-label", reveal ? "隐藏密码" : "显示密码");
+    eye.classList.toggle("on", reveal);
+    passEl.focus();
+  };
+
   document.getElementById("login-form").onsubmit = async (e) => {
     e.preventDefault();
     const username = document.getElementById("login-user").value.trim();
-    const password = document.getElementById("login-pass").value;
+    const password = passEl.value;
     try {
       const r = await fetch("/api/auth/login", {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -168,14 +230,14 @@ function renderLogin(message = "") {
       });
       if (!r.ok) {
         const d = await r.json().catch(() => ({}));
-        renderLogin(d.detail || "登录失败");
+        showError(d.detail || "登录失败");
         return;
       }
       state.user = (await r.json()).user;
       location.hash = "#/";
       route();
     } catch (err) {
-      renderLogin("网络错误：" + err.message);
+      showError("网络错误：" + err.message);
     }
   };
 }
@@ -254,7 +316,7 @@ async function renderLibrary() {
     <div class="page">
       <h1>素材库</h1>
       <div class="dropzone" id="dropzone">
-        <div class="dz-icon">⬆️</div>
+        <div class="dz-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.5V4"/><path d="M7.2 8.8 12 4l4.8 4.8"/><path d="M4.5 14.5v3.2a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-3.2"/></svg></div>
         <div>拖拽视频 / 音频文件到这里，或点击选择</div>
         <div class="dz-hint">支持 mp4 / mkv / mov / mp3 / wav / m4a 等</div>
         <input type="file" id="file-input" hidden accept="video/*,audio/*">
