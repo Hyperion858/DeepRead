@@ -43,7 +43,7 @@ from pipeline.transcribe import (
     normalize_media_duration,
     validate_timeline,
 )
-from pipeline.align import fuse, embedded_trust
+from pipeline.align import fuse
 from pipeline import backup as backup_mod
 from pipeline import cookies as cookies_mod
 from pipeline import health as health_mod
@@ -693,6 +693,11 @@ class JobState:
 
 JOBS: dict[str, JobState] = {}
 JOBS_LOCK = threading.RLock()  # guards check-then-act on the job registry
+# Courses deleted while their pipeline was still running.  The directory is
+# kept until the thread exits (then removed in run_pipeline's finally), and
+# all list/status reads hide it meanwhile.  Without this, set_stage recreated
+# the deleted directory and the "cancelled" course reappeared minutes later.
+_DELETED_COURSES: set[str] = set()
 
 # Fine-grained per-course locks for the status.json read-modify-write cycle
 # in set_stage (concurrent progress callbacks from OCR/ASR worker threads
@@ -866,6 +871,13 @@ def set_stage(cid: str, stage: str, detail: str = "", progress: float | None = N
       ``runlog=False`` here and go through :func:`runlog_progress` instead, so
       the log gets real-time feedback without one line per worker callback.
     """
+    # A course deleted mid-run must stay dead: never recreate its status.json.
+    # The terminal "cancelled" write (from run_pipeline's handler) is a no-op
+    # too — the directory is removed by the thread's finally block.
+    if cid in _DELETED_COURSES:
+        if stage != "cancelled":
+            raise PipelineCancelled()
+        return
     # serialize the read-modify-write on status.json: worker threads emit
     # progress callbacks concurrently and a torn update used to lose fields
     with _course_lock(cid):
@@ -1167,55 +1179,77 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
             # 3. OCR burned-in subtitles (video only) — ASR-guided sampling:
             #    one frame per spoken sentence (text cross-check) plus dense
             #    sampling in silent stretches (captions without speech).
-            #    When an authored track already passed embedded_trust it is the
-            #    better caption source for every sentence, so OCR frames would
-            #    add vision cost for zero fusion value: skip the channel.
-            _trust_embedded = False
-            if embedded_lines:
-                _trust_embedded = embedded_trust(
-                    embedded_lines,
-                    asr_count=len(asr_segments),
-                    media_dur=float(meta.get("duration") or 0),
-                )
+            #    An existing embedded / downloaded subtitle track always wins:
+            #    OCR would add vision cost for zero fusion value. Without a
+            #    track, six ASR-aligned frames first decide whether the picture
+            #    has hard captions at all; a clean video skips the expensive
+            #    channel entirely.
             if "ocr" in channels and meta.get("kind") == "video":
-                if _trust_embedded:
-                    set_stage(cid, "ocr", "字幕轨可信，跳过 OCR 通道", 0.72)
-                    log_event("runtime", "字幕轨可信，跳过 OCR 通道", course_id=cid)
+                _embedded_src = ""
+                if embedded_lines:
+                    _embedded_src = ("下载字幕"
+                                     if embedded_lines[0].get("source") == "subtitle"
+                                     else "内嵌字幕轨")
+                if _embedded_src:
+                    set_stage(cid, "ocr", f"{_embedded_src}已就绪，跳过 OCR 通道", 0.72)
+                    log_event("runtime", f"{_embedded_src}已就绪，跳过 OCR 通道",
+                              course_id=cid)
                 else:
-                    step += 1
-                    _ocr_workers = max(1, int(cfg.get("ocr_workers") or 6))
-                    _ocr_interval = max(0.5, float(cfg.get("ocr_interval") or 1.0))
-                    # the configured cap can be too sparse for a long video
-                    # (80 frames on 12:40 = one frame every 9.5 s); the floor
-                    # is one frame per 3 s. Both numbers are logged.
-                    _ocr_configured = int(cfg.get("ocr_max_frames") or 80)
-                    _ocr_budget = effective_frame_budget(
-                        float(meta.get("duration") or 0), _ocr_configured)
-                    _ocr_budget_note = (
-                        f"预算 {_ocr_budget} 帧"
-                        + (f"（配置 {_ocr_configured} 帧，按片长补到每 3s 一帧）"
-                           if _ocr_budget > _ocr_configured else "")
-                    )
-                    set_stage(cid, "ocr",
-                              f"OCR 识别画面硬字幕…（{_ocr_budget_note} · 并发 {_ocr_workers}"
-                              f" · 静音段每 {_ocr_interval:.1f}s 一帧）", 0.72)
+                    set_stage(cid, "ocr", "快速检测画面硬字幕…", 0.70)
+                    _has_hard_subs = True
                     try:
-                        ocr_lines = extract_ocr_subtitles(
+                        _has_hard_subs = probe_burned_in_subtitles(
                             media_path, cdir, cfg,
-                            progress_cb=_progress_pair(cid, "ocr", 0.72, 0.18),
-                            should_cancel=lambda: bool(job and job.cancelled),
-                            workers=_ocr_workers,
-                            interval=_ocr_interval,
                             speech_spans=asr_segments,
+                            should_cancel=lambda: bool(job and job.cancelled),
                         )
-                    except Exception as ocr_exc:  # noqa: BLE001 — OCR is best-effort
-                        set_stage(cid, "ocr", f"OCR 失败: {ocr_exc}", 0.9)
-                        ocr_lines = []
-                    append_runlog(cid, {
-                        "stage": "ocr", "level": "info",
-                        "message": f"OCR 完成：{len(ocr_lines)} 条字幕",
-                        "progress": 0.9,
-                    })
+                    except PipelineCancelled:
+                        raise
+                    except Exception as probe_exc:  # noqa: BLE001
+                        # Unknown is not "no": fall back to the full pass
+                        # rather than silently losing captions.
+                        log_event("runtime", f"画面硬字幕预检失败，改跑完整 OCR: {probe_exc}",
+                                  course_id=cid, level="warn")
+                    if not _has_hard_subs:
+                        set_stage(cid, "ocr", "未检测到画面硬字幕，跳过 OCR 通道", 0.9)
+                        log_event("runtime", "未检测到画面硬字幕，跳过 OCR 通道",
+                                  course_id=cid)
+                    else:
+                        step += 1
+                        _ocr_workers = max(1, int(cfg.get("ocr_workers") or 6))
+                        _ocr_interval = max(0.5, float(cfg.get("ocr_interval") or 1.0))
+                        # the configured cap can be too sparse for a long video
+                        # (80 frames on 12:40 = one frame every 9.5 s); the floor
+                        # is one frame per 3 s. Both numbers are logged.
+                        _ocr_configured = int(cfg.get("ocr_max_frames") or 80)
+                        _ocr_budget = effective_frame_budget(
+                            float(meta.get("duration") or 0), _ocr_configured)
+                        _ocr_budget_note = (
+                            f"预算 {_ocr_budget} 帧"
+                            + (f"（配置 {_ocr_configured} 帧，按片长补到每 3s 一帧）"
+                               if _ocr_budget > _ocr_configured else "")
+                        )
+                        set_stage(cid, "ocr",
+                                  f"检测到画面硬字幕，OCR 识别中…（{_ocr_budget_note}"
+                                  f" · 并发 {_ocr_workers}"
+                                  f" · 静音段每 {_ocr_interval:.1f}s 一帧）", 0.72)
+                        try:
+                            ocr_lines = extract_ocr_subtitles(
+                                media_path, cdir, cfg,
+                                progress_cb=_progress_pair(cid, "ocr", 0.72, 0.18),
+                                should_cancel=lambda: bool(job and job.cancelled),
+                                workers=_ocr_workers,
+                                interval=_ocr_interval,
+                                speech_spans=asr_segments,
+                            )
+                        except Exception as ocr_exc:  # noqa: BLE001 — OCR is best-effort
+                            set_stage(cid, "ocr", f"OCR 失败: {ocr_exc}", 0.9)
+                            ocr_lines = []
+                        append_runlog(cid, {
+                            "stage": "ocr", "level": "info",
+                            "message": f"OCR 完成：{len(ocr_lines)} 条字幕",
+                            "progress": 0.9,
+                        })
 
             # 4. fusion: the audio owns the timeline, the captions own the
             #    words (pipeline/align.py::_fuse_asr_anchored). Embedded track
@@ -1340,11 +1374,20 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
                       detail=traceback.format_exc(), level="error")
     finally:
         _result["done"] = True
-        JOBS.pop(cid, None)
+        with JOBS_LOCK:
+            if cid in _DELETED_COURSES:
+                # deferred delete requested while this run was alive
+                _DELETED_COURSES.discard(cid)
+                shutil.rmtree(course_dir(cid), ignore_errors=True)
+                db.delete_course_grants(cid)
+            JOBS.pop(cid, None)
 
 
 from pipeline.subtitles import extract_subtitle_channel  # noqa: E402
-from pipeline.ocr import effective_frame_budget, extract_ocr_subtitles  # noqa: E402
+from pipeline.ocr import (  # noqa: E402
+    effective_frame_budget, extract_ocr_subtitles,
+    probe_burned_in_subtitles,
+)
 from pipeline import fetcher  # noqa: E402
 
 
@@ -1965,6 +2008,13 @@ def find_media_file(mat: dict[str, Any]) -> Path | None:
 
 def material_payload(mat: dict[str, Any]) -> dict[str, Any]:
     media = find_media_file(mat)
+    course_id = mat.get("course_id", "")
+    course_stage = ""
+    course_detail = ""
+    if course_id:
+        cstatus = read_json(COURSES_DIR / course_id / "status.json", {}) or {}
+        course_stage = str(cstatus.get("stage") or "")
+        course_detail = str(cstatus.get("detail") or "")
     return {
         "id": mat.get("id"),
         "title": mat.get("title", ""),
@@ -1977,7 +2027,9 @@ def material_payload(mat: dict[str, Any]) -> dict[str, Any]:
         "duration": mat.get("duration", 0),
         "size_mb": round(media.stat().st_size / 1024 / 1024, 1) if media else 0,
         "media_exists": bool(media),
-        "course_id": mat.get("course_id", ""),
+        "course_id": course_id,
+        "course_stage": course_stage,
+        "course_detail": course_detail,
         "created_at": mat.get("created_at", ""),
         "note": mat.get("note", ""),
         "last_channels": mat.get("last_channels", []),
@@ -1990,6 +2042,19 @@ def material_payload(mat: dict[str, Any]) -> dict[str, Any]:
 def list_materials(request: Request):
     user = _user(request)
     mine = db.owned_material_ids(user["id"])
+    # Repair missing material→course links from the course side.  A material
+    # could lose its link (e.g. an older duplicate course was deleted) while
+    # the current course still exists; without this the library shows
+    # "生成课程" for a material that already has a course.
+    course_by_material: dict[str, str] = {}
+    if COURSES_DIR.is_dir():
+        for cdir in sorted(COURSES_DIR.iterdir(), reverse=True):
+            if not cdir.is_dir() or cdir.name in _DELETED_COURSES:
+                continue
+            cmeta = read_json(cdir / "meta.json", {}) or {}
+            cmid = str(cmeta.get("material_id") or "")
+            if cmid and cmid not in course_by_material:
+                course_by_material[cmid] = cdir.name
     items = []
     for mdir in sorted(MATERIALS_DIR.iterdir(), reverse=True):
         if not mdir.is_dir():
@@ -1998,6 +2063,15 @@ def list_materials(request: Request):
         if auth.is_admin(user) or mdir.name in mine:
             mat = read_json(mdir / "material.json") or {}
             if mat:
+                linked = str(mat.get("course_id") or "")
+                if linked in _DELETED_COURSES or (
+                        linked and not (COURSES_DIR / linked).exists()):
+                    linked = ""
+                if not linked:
+                    linked = course_by_material.get(str(mat.get("id") or mdir.name), "")
+                if linked != mat.get("course_id"):
+                    mat["course_id"] = linked
+                    write_json(mdir / "material.json", mat)
                 items.append(material_payload(mat))
     return items
 
@@ -2794,7 +2868,7 @@ def list_courses(request: Request):
     usernames = {u["id"]: u["username"] for u in db.list_users()}
     items = []
     for cdir in sorted(COURSES_DIR.iterdir(), reverse=True):
-        if not cdir.is_dir():
+        if not cdir.is_dir() or cdir.name in _DELETED_COURSES:
             continue
         meta = read_json(cdir / "meta.json", {}) or {}
         mid = meta.get("material_id") or ""
@@ -2860,6 +2934,15 @@ async def generate(cid: str, request: Request):
     # channel choice: request override > meta.channels > material's last choice
     valid = {"embedded", "ocr", "asr"}
     meta = read_json(cdir / "meta.json", {}) or {}
+    # Keep the library link healthy on regenerate: the material may have lost
+    # course_id (e.g. an older duplicate course was deleted).
+    _mid = str(meta.get("material_id") or "")
+    if _mid:
+        _mpath = material_dir(_mid) / "material.json"
+        _mat = read_json(_mpath)
+        if _mat is not None and _mat.get("course_id") != cid:
+            _mat["course_id"] = cid
+            write_json(_mpath, _mat)
     channels_in = body.get("channels")
     if isinstance(channels_in, list) and channels_in:
         channels = {c for c in channels_in if c in valid}
@@ -2955,7 +3038,7 @@ def get_course(cid: str, request: Request):
     if not auth.can_view_course(user, cid):
         raise HTTPException(403, "无权访问该课程")
     cdir = course_dir(cid)
-    if not cdir.exists():
+    if cid in _DELETED_COURSES or not cdir.exists():
         raise HTTPException(404, "课程不存在")
     meta = read_json(cdir / "meta.json", {}) or {}
     status = read_json(cdir / "status.json", {}) or {}
@@ -2985,7 +3068,18 @@ def delete_course(cid: str, request: Request):
     if not cdir.exists():
         raise HTTPException(404, "课程不存在")
     meta = read_json(cdir / "meta.json", {}) or {}
-    shutil.rmtree(cdir, ignore_errors=True)
+    job = JOBS.get(cid)
+    if job is not None:
+        # The pipeline thread is still alive. Cancel it and defer the rmtree
+        # until it exits; deleting the directory now lets set_stage recreate
+        # it and the course shows up again later. The list endpoints hide
+        # tombstoned ids immediately, so the UI sees the delete at once.
+        job.cancelled = True
+        _DELETED_COURSES.add(cid)
+        deferred = True
+    else:
+        shutil.rmtree(cdir, ignore_errors=True)
+        deferred = False
     # unlink the material's course reference — ONLY if the material still
     # points at THIS course (deleting an old duplicate must not clear the
     # link to the material's current course)
@@ -2996,9 +3090,12 @@ def delete_course(cid: str, request: Request):
         if mat is not None and mat.get("course_id") == cid:
             mat["course_id"] = ""
             write_json(mat_path, mat)
-    db.delete_course_grants(cid)
-    _audit(request, "action", f"删除课程「{meta.get('title', cid)}」", course_id=cid)
-    return {"ok": True}
+    if not deferred:
+        db.delete_course_grants(cid)
+    _audit(request, "action",
+           f"删除课程「{meta.get('title', cid)}」" + ("（等待生成线程停止）" if deferred else ""),
+           course_id=cid)
+    return {"ok": True, "deferred": deferred}
 
 
 # ---------------------------------------------------------------- API: calibration

@@ -297,6 +297,25 @@ def test_ocr_meta_answers_are_refusals_but_real_captions_survive():
         "I work for the national union of students.")
 
 
+def test_probe_sample_times_are_spread_across_the_video():
+    spans = [{"start": float(i * 10), "end": float(i * 10 + 6)} for i in range(40)]
+    times = ocr._probe_sample_times(400.0, spans, samples=6)
+    assert len(times) == 6
+    assert times == sorted(times)
+    assert 0 < times[0] < times[-1] < 400
+    fallback = ocr._probe_sample_times(60.0, [], samples=4)
+    assert len(fallback) == 4
+    assert 0 < fallback[0] < fallback[-1] < 60
+
+
+def test_probe_caption_heuristic_rejects_meta_and_accepts_dialogue():
+    assert ocr._looks_like_caption("Tell me about yourself.")
+    assert ocr._looks_like_caption("我在全国学生联合会工作")
+    assert not ocr._looks_like_caption("plaintext")
+    assert not ocr._looks_like_caption("TEDx Northwestern")
+    assert not ocr._looks_like_caption("图中没有字幕")
+
+
 # --------------------------------------------------------------------------
 # standalone runner (works without pytest)
 # --------------------------------------------------------------------------

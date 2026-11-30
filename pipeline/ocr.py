@@ -1048,6 +1048,78 @@ def is_model_refusal(text: str) -> bool:
     return any(p.search(s) for p in _REFUSAL_PATTERNS)
 
 
+def _probe_sample_times(duration: float, speech_spans: list[dict[str, Any]] | None,
+                        samples: int = 6) -> list[float]:
+    """A handful of spoke-aligned timestamps spread across the video."""
+    mids = sorted({
+        round((float(s.get("start") or 0.0) + float(s.get("end") or 0.0)) / 2, 2)
+        for s in (speech_spans or [])
+        if float(s.get("end") or 0.0) > float(s.get("start") or 0.0)
+    })
+    if mids:
+        if len(mids) <= samples:
+            return mids
+        last = len(mids) - 1
+        return [mids[round(i * last / (samples - 1))] for i in range(samples)]
+    return [duration * (i + 0.5) / samples for i in range(samples)]
+
+
+def _looks_like_caption(text: str) -> bool:
+    s = clean_ocr_text(text)
+    if not s or is_model_refusal(s):
+        return False
+    letters = len(re.findall(r"[A-Za-z一-鿿]", s))
+    return len(s) >= 4 and letters >= 3
+
+
+def probe_burned_in_subtitles(
+    media_path: Path,
+    course_dir: Path,
+    cfg: dict[str, Any],
+    speech_spans: list[dict[str, Any]] | None = None,
+    samples: int = 6,
+    should_cancel: Callable[[], bool] | None = None,
+) -> bool:
+    """Cheaply decide whether the picture carries burned-in captions.
+
+    Six ASR-aligned frames are enough to tell a captioned video (text on most
+    probes) from a clean one (none, or only a title/watermark).  A false
+    negative costs a little caption coverage; a false positive only falls
+    back to the old full OCR run.  Two separate frames must read as caption
+    text, so a single title card cannot trigger the expensive channel.
+    """
+    prov = _vision_provider(cfg)
+    if not prov.get("base_url") or not prov.get("model"):
+        return False
+    duration = probe_duration(media_path)
+    if not duration or duration <= 1:
+        return False
+    band = detect_caption_band(media_path, duration)
+    times = _probe_sample_times(duration, speech_spans, samples)
+    frames_dir = course_dir / "ocr_frames"
+    try:
+        frames = extract_frames(
+            media_path, course_dir, band=band, sample_times=times,
+            mode="seek", threads=2, should_cancel=should_cancel,
+        )
+        if not frames:
+            return False
+        hits = 0
+        with httpx.Client() as client:
+            for frame in frames:
+                if should_cancel and should_cancel():
+                    raise PipelineCancelled
+                try:
+                    text = ocr_frame(client, prov, frame)
+                except Exception:  # noqa: BLE001 — one bad probe is not a verdict
+                    continue
+                if _looks_like_caption(text):
+                    hits += 1
+        return hits >= 2
+    finally:
+        shutil.rmtree(frames_dir, ignore_errors=True)
+
+
 def extract_ocr_subtitles(
     media_path: Path,
     course_dir: Path,

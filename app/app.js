@@ -421,8 +421,25 @@ async function refreshMaterials() {
       </colgroup>
       <tr><th>标题</th><th>类型</th><th>大小</th><th>添加时间</th><th>平台</th><th>方式</th><th>状态</th><th></th></tr>` +
       list.map((m) => {
-        const statusLabel = { ready: "就绪", downloading: "下载中", error: "下载失败" }[m.status || "ready"] || "就绪";
+        const impErr = m.status === "error";
         const downloading = m.status === "downloading";
+        const courseStageLabel = {
+          uploaded: "等待生成", downloading: "下载视频", transcribing: "语音转写",
+          subtitles: "字幕处理", ocr: "OCR 硬字幕", channels: "通道处理",
+          aligning: "对齐融合", generating: "翻译与精讲",
+          ready: "已完成", error: "生成失败", cancelled: "已取消",
+        }[m.course_stage] || m.course_stage;
+        const courseWorking = ["uploaded", "downloading", "transcribing", "subtitles",
+          "ocr", "channels", "aligning", "generating"].includes(m.course_stage);
+        const statusLabel = courseWorking
+          ? `生成中 · ${courseStageLabel}`
+          : m.course_stage === "ready" ? "已生成"
+          : m.course_stage === "error" ? "生成失败"
+          : m.course_stage === "cancelled" ? "已取消"
+          : ({ ready: "就绪", downloading: "下载中", error: "下载失败" }[m.status || "ready"] || "就绪");
+        const busy = downloading || courseWorking;
+        const statusNote = m.error || m.course_detail || "";
+        const flagged = impErr || m.course_stage === "error";
         const platform = materialPlatform(m.source_url);
         return `
       <tr data-mid="${esc(m.id)}">
@@ -437,13 +454,14 @@ async function refreshMaterials() {
         <td>${fmtCNTime(m.created_at)}</td>
         <td><span class="mat-platform${platform.upload ? " muted" : ""}">${platform.label}</span></td>
         <td>${m.source_url ? `<a href="${esc(m.source_url)}" target="_blank" rel="noopener" style="color:var(--accent)">链接</a>` : "上传"}</td>
-        <td>${downloading ? '<span class="spinner"></span> ' : ""}<span class="${m.status === "error" ? "flag-uncertain" : ""}" title="${esc(m.error || "")}">${statusLabel}${m.error ? " · " + esc(m.error.slice(0, 60)) : ""}</span></td>
+        <td>${busy ? '<span class="spinner"></span> ' : ""}<span class="${flagged ? "flag-uncertain" : ""}" title="${esc(statusNote)}">${statusLabel}${statusNote ? " · " + esc(statusNote.slice(0, 60)) : ""}</span></td>
         <td class="mat-act-cell"><div class="arow">
           ${m.course_id && m.media_exists ? `<a class="badge ready" style="text-decoration:none" href="#/course/${esc(m.course_id)}?hl=material">查看课程 →</a>` : ""}
-          ${!m.course_id && !downloading && m.status !== "error" ? `<button class="primary" data-genc="${esc(m.id)}" ${m.media_exists ? "" : "disabled"}>生成课程</button>` : ""}
+          ${!m.course_id && !busy && m.status !== "error" ? `<button class="primary" data-genc="${esc(m.id)}" ${m.media_exists ? "" : "disabled"}>生成课程</button>` : ""}
+          ${courseWorking && m.course_id ? `<button data-cancel-course="${esc(m.course_id)}" title="停止这次生成">取消生成</button>` : ""}
           ${m.status === "error" ? `<button data-reimport="${esc(m.id)}" title="用原链接重新导入">↻ 重试导入</button>` : ""}
-          ${m.source_url && !downloading && m.status !== "error" ? `<button data-subs="${esc(m.id)}" title="从平台下载/更新 CC 字幕（需先在导入设置配置 cookies）">⤓ CC</button>` : ""}
-          ${m.media_exists && m.course_id && m.status !== "error" ? `<button data-regen="${esc(m.course_id)}" title="重新生成课程">↻</button>` : ""}
+          ${m.source_url && !busy && m.status !== "error" ? `<button data-subs="${esc(m.id)}" title="从平台下载/更新 CC 字幕（需先在导入设置配置 cookies）">⤓ CC</button>` : ""}
+          ${m.media_exists && m.course_id && !courseWorking && m.status !== "error" ? `<button data-regen="${esc(m.course_id)}" title="重新生成课程">↻</button>` : ""}
           <button class="danger" data-del="${esc(m.id)}">删除</button>
         </div></td>
       </tr>`;
@@ -470,6 +488,19 @@ async function refreshMaterials() {
             .then(() => toast("重新生成已开始"))
             .catch((err) => toast(err.message));
         });
+      };
+    });
+    wrap.querySelectorAll("[data-cancel-course]").forEach((btn) => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          await api(`/api/courses/${btn.dataset.cancelCourse}/cancel`, { method: "POST" });
+          toast("已发送取消，正在停止…");
+          refreshMaterials();
+        } catch (err) {
+          btn.disabled = false;
+          toast(err.message);
+        }
       };
     });
     wrap.querySelectorAll("[data-subs]").forEach((btn) => {
@@ -633,6 +664,7 @@ async function refreshCourses() {
         ${c.stage === "ready" ? `<div class="progressbar"><div style="width:${c.learned_percent || 0}%"></div></div>
                                  <div class="cc-detail">已学 ${c.learned_percent || 0}%</div>` : ""}
         ${c.stage === "uploaded" && canManage ? `<button class="primary" data-gen="${c.id}">开始生成</button>` : ""}
+        ${working && canManage ? `<button data-cancel="${c.id}" title="停止这次生成">取消生成</button>` : ""}
         ${c.stage === "error" ? `<div class="cc-detail" style="color:var(--red)">${esc(c.detail || "")}</div>` : ""}
         ${c.stage === "error" && canManage ? `<button class="primary" data-gen="${c.id}">重试</button>` : ""}
         ${c.material_id && canManage ? `<a class="cc-viewmat" href="#/library?hl=${esc(c.material_id)}" title="查看素材" onclick="event.stopPropagation()">📥 素材</a>` : ""}
@@ -646,7 +678,7 @@ async function refreshCourses() {
 
     grid.querySelectorAll(".course-card").forEach((card) => {
       card.onclick = (e) => {
-        if (e.target.closest("[data-gen],[data-del],[data-share],[data-crename]")) return;
+        if (e.target.closest("[data-gen],[data-cancel],[data-del],[data-share],[data-crename]")) return;
         location.hash = `#/course/${card.dataset.id}`;
       };
     });
@@ -680,6 +712,20 @@ async function refreshCourses() {
           toast("已开始生成");
           refreshCourses();
         } catch (err) { toast(err.message); }
+      };
+    });
+    grid.querySelectorAll("[data-cancel]").forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        btn.disabled = true;
+        try {
+          await api(`/api/courses/${btn.dataset.cancel}/cancel`, { method: "POST" });
+          toast("已发送取消，正在停止…");
+          refreshCourses();
+        } catch (err) {
+          btn.disabled = false;
+          toast(err.message);
+        }
       };
     });
     grid.querySelectorAll("[data-del]").forEach((btn) => {
@@ -849,7 +895,10 @@ function drawCoursePage() {
             <div class="form-actions" style="justify-content:center">
               <button class="primary" onclick="location.reload()">刷新状态</button>
             </div>`}
-            <div style="text-align:center;margin-top:18px"><a href="#/courses" class="gen-back">← 返回课程库</a></div>
+            <div class="form-actions" style="justify-content:center;margin-top:14px">
+              ${working ? `<button id="btn-cancel-gen">取消生成</button>` : ""}
+              <a href="#/courses" class="gen-back" style="align-self:center">← 返回课程库</a>
+            </div>
           </div>
         </div>
         <div class="gen-right run-log">
@@ -866,6 +915,19 @@ function drawCoursePage() {
         </div>
       </div>`);
     if (working) {
+      const cancelGenBtn = document.getElementById("btn-cancel-gen");
+      if (cancelGenBtn) {
+        cancelGenBtn.onclick = async () => {
+          cancelGenBtn.disabled = true;
+          try {
+            await api(`/api/courses/${meta.id}/cancel`, { method: "POST" });
+            toast("已发送取消，正在停止…");
+          } catch (err) {
+            cancelGenBtn.disabled = false;
+            toast(err.message);
+          }
+        };
+      }
       clearInterval(state.pollTimer);
       state.pollTimer = setInterval(async () => {
         const st = await api(`/api/courses/${meta.id}`).catch(() => null);
@@ -976,12 +1038,14 @@ function drawCoursePage() {
         <div class="player-wrap" id="player-wrap">
           ${isAudio
             ? `<div class="audio-ph" style="align-self:center"><div class="ph-wave">〰〰〰🎶〰〰〰</div>${esc(meta.title)}<br><audio id="player" src="${mediaUrl}" controls style="margin-top:14px"></audio></div>`
-            : `<video id="player" src="${mediaUrl}" controls playsinline></video>`}
+            : `<video id="player" src="${mediaUrl}" controls playsinline></video>
+               <div class="player-subtitle" id="player-subtitle" hidden></div>`}
         </div>
         <div class="cp-controls">
           <button id="ctl-prev" title="上一句" aria-label="上一句">⏮</button>
           <button id="ctl-ab" title="A-B 循环" aria-label="A-B 循环">A-B</button>
           <button id="ctl-follow" title="字幕跟随开关" aria-label="字幕跟随开关">不跟随</button>
+          <button id="ctl-sub" title="视频画面字幕开关" aria-label="视频画面字幕开关" class="on">字幕</button>
           <button id="ctl-goto" title="跳到当前播放的句子" aria-label="跳到当前播放的句子">⤓ 当前句</button>
           <div class="speed-group">
             ${["0.75", "1", "1.25", "1.5"].map((v) =>
@@ -1097,8 +1161,32 @@ function drawCoursePage() {
   renderReadTab();
 
   // ---- playback sync ----
+  let showSubs = true;
+  function updatePlayerSubtitle() {
+    const el = document.getElementById("player-subtitle");
+    if (!el) return;
+    if (!showSubs) { el.hidden = true; return; }
+    const t = player.currentTime;
+    const cur = sentences.find((s) => t >= s.start && t < s.end);
+    if (!cur) { el.hidden = true; return; }
+    el.innerHTML = `<span class="ps-en">${esc(cur.text)}</span>`
+      + (cur.translation ? `<span class="ps-tr">${esc(cur.translation)}</span>` : "");
+    el.hidden = false;
+  }
+  const subBtn = document.getElementById("ctl-sub");
+  if (subBtn) {
+    subBtn.classList.toggle("on", showSubs);
+    subBtn.onclick = () => {
+      showSubs = !showSubs;
+      subBtn.classList.toggle("on", showSubs);
+      updatePlayerSubtitle();
+    };
+  }
+  player.addEventListener("seeked", updatePlayerSubtitle);
+  updatePlayerSubtitle();
   player.addEventListener("timeupdate", () => {
     handleAbLoop(player);
+    updatePlayerSubtitle();
     const t = player.currentTime;
     const idx = findSentenceAt(t, sentences);
     if (idx !== null && idx !== activeId) {
