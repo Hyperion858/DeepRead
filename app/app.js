@@ -1022,6 +1022,9 @@ function drawCoursePage() {
 
   const isAudio = meta.kind === "audio";
   const mediaUrl = `/media/${meta.id}/file`;
+  // downloaded CC tracks (material sidecars) — shown as a real subtitle track
+  const nativeSubs = (state.course?.subtitles || []).length > 0;
+  const subSrc = `/api/courses/${encodeURIComponent(meta.id)}/subtitles.vtt`;
   const sentences = calibratedSentences();
   const rawSentences = lesson.sentences || [];
 
@@ -1038,7 +1041,9 @@ function drawCoursePage() {
         <div class="player-wrap" id="player-wrap">
           ${isAudio
             ? `<div class="audio-ph" style="align-self:center"><div class="ph-wave">〰〰〰🎶〰〰〰</div>${esc(meta.title)}<br><audio id="player" src="${mediaUrl}" controls style="margin-top:14px"></audio></div>`
-            : `<video id="player" src="${mediaUrl}" controls playsinline></video>
+            : `<video id="player" src="${mediaUrl}" controls playsinline>
+                 ${nativeSubs ? `<track kind="subtitles" srclang="en" label="双语字幕" src="${subSrc}" default>` : ""}
+               </video>
                <div class="player-subtitle" id="player-subtitle" hidden></div>`}
         </div>
         <div class="cp-controls">
@@ -1162,10 +1167,19 @@ function drawCoursePage() {
 
   // ---- playback sync ----
   let showSubs = true;
+  function nativeTrack() {
+    return player.textTracks && player.textTracks[0] ? player.textTracks[0] : null;
+  }
+  function setNativeSubs(on) {
+    const track = nativeTrack();
+    if (track) track.mode = on ? "showing" : "hidden";
+  }
   function updatePlayerSubtitle() {
     const el = document.getElementById("player-subtitle");
     if (!el) return;
-    if (!showSubs) { el.hidden = true; return; }
+    // a downloaded CC track renders itself over the video; the lesson-text
+    // overlay is only the fallback for courses without one
+    if (nativeSubs || !showSubs) { el.hidden = true; return; }
     const t = player.currentTime;
     const cur = sentences.find((s) => t >= s.start && t < s.end);
     if (!cur) { el.hidden = true; return; }
@@ -1179,8 +1193,13 @@ function drawCoursePage() {
     subBtn.onclick = () => {
       showSubs = !showSubs;
       subBtn.classList.toggle("on", showSubs);
+      setNativeSubs(showSubs);
       updatePlayerSubtitle();
     };
+  }
+  if (nativeSubs) {
+    setNativeSubs(showSubs);
+    player.addEventListener("loadedmetadata", () => setNativeSubs(showSubs));
   }
   player.addEventListener("seeked", updatePlayerSubtitle);
   updatePlayerSubtitle();

@@ -702,6 +702,11 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
 }
 .player-subtitle .ps-en { display: block; font-size: clamp(15px, 1.35vw, 21px); font-weight: 600; }
 .player-subtitle .ps-tr { display: block; margin-top: 2px; font-size: clamp(12px, 1.05vw, 16px); color: #e8ddc9; }
+/* native CC track cues (downloaded sidecar subtitles) */
+video::cue {
+  font-size: clamp(14px, 1.25vw, 20px); line-height: 1.4;
+  color: #fffdf8; background: rgba(10, 12, 16, .72);
+}
 .audio-ph { width: 100%; padding: 30px 24px; color: #9c9184; text-align: center; }
 .audio-ph .ph-wave { font-size: clamp(28px, 4vw, 40px); margin-bottom: 10px; opacity: .5; }
 .cp-controls {

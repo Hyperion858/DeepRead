@@ -1383,7 +1383,7 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
             JOBS.pop(cid, None)
 
 
-from pipeline.subtitles import extract_subtitle_channel  # noqa: E402
+from pipeline.subtitles import display_cues, extract_subtitle_channel  # noqa: E402
 from pipeline.ocr import (  # noqa: E402
     effective_frame_budget, extract_ocr_subtitles,
     probe_burned_in_subtitles,
@@ -3043,9 +3043,16 @@ def get_course(cid: str, request: Request):
     meta = read_json(cdir / "meta.json", {}) or {}
     status = read_json(cdir / "status.json", {}) or {}
     cal = _load_calibration(cid, user["id"])
+    # sidecar CC files downloaded for the linked material, if any
+    subtitles: list[str] = []
+    mid = meta.get("material_id") or ""
+    if mid:
+        mat = read_json(material_dir(mid) / "material.json", {}) or {}
+        subtitles = list(mat.get("subtitles") or [])
     return {
         "meta": meta,
         "status": status,
+        "subtitles": subtitles,
         "source": read_json(cdir / "source.json") or {},
         "lesson": read_json(cdir / "lesson.json") or {},
         "deleted_sentences": _load_deleted(cid),
@@ -3055,6 +3062,44 @@ def get_course(cid: str, request: Request):
             "text_edits": cal.get("text_edits", {}),
         },
     }
+
+
+def _vtt_ts(sec: float) -> str:
+    ms = max(0, int(round(float(sec) * 1000)))
+    h, ms = divmod(ms, 3_600_000)
+    m, ms = divmod(ms, 60_000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
+
+
+@app.get("/api/courses/{cid}/subtitles.vtt")
+def course_subtitles(cid: str, request: Request):
+    """Bilingual VTT built from the downloaded CC tracks for the player."""
+    user = _user(request)
+    if not auth.can_view_course(user, cid):
+        raise HTTPException(403, "无权访问该课程")
+    cdir = course_dir(cid)
+    if cid in _DELETED_COURSES or not cdir.exists():
+        raise HTTPException(404, "课程不存在")
+    meta = read_json(cdir / "meta.json", {}) or {}
+    mid = str(meta.get("material_id") or "")
+    mat = read_json(material_dir(mid) / "material.json", {}) if mid else {}
+    media = find_media_file(mat) if mat else None
+    if media is None:
+        raise HTTPException(404, "没有可用的字幕")
+    cues = display_cues(media)
+    if not cues:
+        raise HTTPException(404, "没有可用的字幕")
+    lines = ["WEBVTT", ""]
+    for cue in cues:
+        text = str(cue.get("text") or "").strip()
+        tr = str(cue.get("translation") or "").strip()
+        if not text:
+            continue
+        lines.append(f"{_vtt_ts(cue['start'])} --> {_vtt_ts(cue['end'])}")
+        lines.append(text + (f"\n{tr}" if tr else ""))
+        lines.append("")
+    return Response("\n".join(lines), media_type="text/vtt")
 
 
 @app.delete("/api/courses/{cid}")

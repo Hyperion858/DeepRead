@@ -20,6 +20,7 @@ if str(PROJECT_ROOT) not in sys.path:
 import pipeline.align as al
 import pipeline.lesson as lesson
 import pipeline.ocr as ocr
+import pipeline.subtitles as subs
 import pipeline.transcribe as tr
 
 
@@ -321,6 +322,28 @@ def test_probe_caption_heuristic_rejects_meta_and_accepts_dialogue():
     assert not ocr._looks_like_caption("plaintext")
     assert not ocr._looks_like_caption("TEDx Northwestern")
     assert not ocr._looks_like_caption("图中没有字幕")
+
+
+# --------------------------------------------------------------------------
+# downloaded CC tracks shown in the player
+# --------------------------------------------------------------------------
+
+def test_display_cues_merge_two_english_cues_under_one_chinese_block(tmp_path):
+    (tmp_path / "media.mp4").write_bytes(b"")
+    (tmp_path / "media.en.srt").write_text(
+        "1\n00:00:01,000 --> 00:00:02,000\nHello there.\n\n"
+        "2\n00:00:02,100 --> 00:00:03,400\nHow are you today?\n\n"
+        "3\n00:00:04,000 --> 00:00:05,000\nGood to see you.\n\n",
+        encoding="utf-8")
+    (tmp_path / "media.zh.srt").write_text(
+        "1\n00:00:01,000 --> 00:00:03,400\n你好，你今天怎么样？\n\n"
+        "2\n00:00:04,000 --> 00:00:05,000\n很高兴见到你。\n\n",
+        encoding="utf-8")
+    cues = subs.display_cues(tmp_path / "media.mp4")
+    assert cues[0]["text"] == "Hello there. How are you today?"
+    assert cues[0]["translation"] == "你好，你今天怎么样？"
+    assert cues[1]["text"] == "Good to see you."
+    assert cues[1]["translation"] == "很高兴见到你。"
 
 
 # --------------------------------------------------------------------------

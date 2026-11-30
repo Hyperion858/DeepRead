@@ -168,6 +168,39 @@ def sidecar_cues(media_path: Path, main_lang: str = "en") -> list[dict[str, Any]
     return main
 
 
+def display_cues(media_path: Path, main_lang: str = "en") -> list[dict[str, Any]]:
+    """Bilingual cues for the player, straight from the downloaded tracks.
+
+    Uses the Chinese track's timing (the platform authored it as one readable
+    block) and pulls in every English cue whose midpoint falls inside it, so a
+    Chinese block that covers two English cues still shows both halves.  When
+    only one language was downloaded, that track is returned as-is.
+    """
+    tracks = _sidecar_tracks(media_path)
+    main = [dict(c) for c in (tracks.get(main_lang) or {}).get("cues", [])]
+    other_lang = "zh" if main_lang != "zh" else "en"
+    other = [dict(c) for c in (tracks.get(other_lang) or {}).get("cues", [])]
+    if main and other:
+        out: list[dict[str, Any]] = []
+        for cue in other:
+            lo, hi = cue["start"] - 0.3, cue["end"] + 0.3
+            parts = [c["text"].strip() for c in main
+                     if lo <= (c["start"] + c["end"]) / 2 <= hi]
+            if not parts:
+                continue
+            out.append({
+                "start": cue["start"], "end": cue["end"],
+                "text": " ".join(p for p in parts if p),
+                "translation": cue["text"].strip(),
+                "lang": main_lang,
+            })
+        if out:
+            return out
+    return [{"start": c["start"], "end": c["end"], "text": c["text"],
+             "translation": c.get("caption_translation", ""), "lang": main_lang}
+            for c in (main or other)]
+
+
 def extract_subtitle_channel(media_path: Path, course_dir: Path,
                              main_lang: str = "en") -> list[dict[str, Any]]:
     """Return [{start, end, text, lang, source}] or [] when absent.
