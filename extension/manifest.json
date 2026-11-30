@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "DeepRead Cookie 导入",
+  "version": "1.0.0",
+  "description": "从浏览器读取抖音 / B站 / YouTube 登录 Cookie，一键写入你的 DeepRead 服务器。",
+  "permissions": ["cookies", "scripting", "tabs", "storage"],
+  "host_permissions": [
+    "*://douyin.com/*",
+    "*://*.douyin.com/*",
+    "*://iesdouyin.com/*",
+    "*://*.iesdouyin.com/*",
+    "*://bilibili.com/*",
+    "*://*.bilibili.com/*",
+    "*://youtube.com/*",
+    "*://*.youtube.com/*",
+    "*://google.com/*",
+    "*://*.google.com/*"
+  ],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "action": {
+    "default_title": "DeepRead Cookie 导入",
+    "default_popup": "popup.html"
+  }
+}

@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DeepRead Cookie 导入</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="hero">
+    <div>
+      <div class="brand"><b><span>Deep</span>Read</b><em>Cookie 导入</em></div>
+      <div class="tagline">登录态直接写入你的服务器</div>
+    </div>
+    <span class="lock" aria-label="仅本地读取">🔒</span>
+  </header>
+
+  <section class="server-box">
+    <label for="server-url">DeepRead 地址</label>
+    <div class="server-row">
+      <input id="server-url" type="url" spellcheck="false" autocomplete="off"
+             placeholder="http://192.168.10.2:8000">
+      <button id="open-app" class="ghost" type="button" title="打开导入设置页">打开</button>
+    </div>
+    <div class="hint" id="server-hint">首次填写一次，之后自动记住；只填你自己的 DeepRead 地址。</div>
+  </section>
+
+  <section class="platforms" aria-label="平台 Cookie">
+    <article class="platform" data-platform="douyin">
+      <div class="p-main">
+        <span class="p-icon">🎵</span>
+        <div>
+          <div class="p-name">抖音</div>
+          <div class="p-status">检查中…</div>
+        </div>
+      </div>
+      <button class="primary" type="button" data-upload="douyin">读取并上传</button>
+    </article>
+
+    <article class="platform" data-platform="bilibili">
+      <div class="p-main">
+        <span class="p-icon">📺</span>
+        <div>
+          <div class="p-name">B站</div>
+          <div class="p-status">检查中…</div>
+        </div>
+      </div>
+      <button class="primary" type="button" data-upload="bilibili">读取并上传</button>
+    </article>
+
+    <article class="platform" data-platform="youtube">
+      <div class="p-main">
+        <span class="p-icon">▶️</span>
+        <div>
+          <div class="p-name">YouTube</div>
+          <div class="p-status">检查中…</div>
+        </div>
+      </div>
+      <button class="primary" type="button" data-upload="youtube">读取并上传</button>
+    </article>
+  </section>
+
+  <div id="status" class="status" role="status" aria-live="polite"></div>
+
+  <p class="privacy">
+    只在点击时读取对应平台 Cookie，直接发送到你填写的 DeepRead 服务器；扩展不保存
+    Cookie 内容。首次上传会请求访问该服务器的权限。
+  </p>
+
+  <script src="cookie-format.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
