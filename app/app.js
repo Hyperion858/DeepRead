@@ -50,11 +50,24 @@ function fmtCNTime(iso) {
 }
 
 function toast(msg, ms = 2600) {
-  document.querySelectorAll(".toast").forEach((t) => t.remove());
+  // a live region has to exist before the text lands in it, otherwise screen
+  // readers never announce the update — so the container is created once and
+  // only ever emptied, never rebuilt.
+  let region = document.getElementById("toast-region");
+  if (!region) {
+    region = document.createElement("div");
+    region.id = "toast-region";
+    region.className = "toast-region";
+    region.setAttribute("role", "status");
+    region.setAttribute("aria-live", "polite");
+    region.setAttribute("aria-atomic", "true");
+    document.body.appendChild(region);
+  }
+  region.querySelectorAll(".toast").forEach((t) => t.remove());
   const el = document.createElement("div");
   el.className = "toast";
   el.textContent = msg;
-  document.body.appendChild(el);
+  region.appendChild(el);
   setTimeout(() => el.remove(), ms);
 }
 
@@ -806,10 +819,10 @@ function drawCoursePage() {
             : `<video id="player" src="${mediaUrl}" controls playsinline></video>`}
         </div>
         <div class="cp-controls">
-          <button id="ctl-prev" title="上一句">⏮</button>
-          <button id="ctl-ab" title="A-B 循环">A-B</button>
-          <button id="ctl-follow" title="字幕跟随开关">不跟随</button>
-          <button id="ctl-goto" title="跳到当前播放的句子">⤓ 当前句</button>
+          <button id="ctl-prev" title="上一句" aria-label="上一句">⏮</button>
+          <button id="ctl-ab" title="A-B 循环" aria-label="A-B 循环">A-B</button>
+          <button id="ctl-follow" title="字幕跟随开关" aria-label="字幕跟随开关">不跟随</button>
+          <button id="ctl-goto" title="跳到当前播放的句子" aria-label="跳到当前播放的句子">⤓ 当前句</button>
           <div class="speed-group">
             ${["0.75", "1", "1.25", "1.5"].map((v) =>
               `<button data-speed="${v}" class="${v === "1" ? "on" : ""}">${v}x</button>`).join("")}
@@ -825,7 +838,7 @@ function drawCoursePage() {
           <button data-tab="hard">长难句</button>
           <button data-tab="shadow">跟读</button>
         </div>
-        <div class="tab-panel" id="tab-panel"></div>
+        <div class="tab-panel" id="tab-panel" data-tab="read"></div>
       </div>
     </div>
   </div>`;
@@ -891,6 +904,8 @@ function drawCoursePage() {
       document.querySelectorAll(".tabs button").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.tab = btn.dataset.tab;
+      // drives the per-tab reading measure in styles.css (only 精读 is capped)
+      document.getElementById("tab-panel").dataset.tab = state.tab;
       panels[state.tab]();
     };
   });
@@ -1104,7 +1119,7 @@ function drawCoursePage() {
       return `
       <div class="sent ${s.lang === "zh" ? "zh" : ""}" data-idx="${s.id}">
         <span class="s-time">${fmtTime(s.start)} → ${fmtTime(s.end)}${flags.join("")}${read ? " ✓" : ""}</span>
-        <div class="s-text">${markVocab(s.text, s.lang, vocabIndex)}</div>
+        <div class="s-text" lang="${s.lang === "zh" ? "zh-CN" : "en"}">${markVocab(s.text, s.lang, vocabIndex)}</div>
         ${s.translation ? `<div class="s-trans">${esc(s.translation)}</div>` : ""}
         ${s.grammar ? `<div class="s-grammar">语法: ${esc(s.grammar)}</div>` : ""}
         ${sentenceActionsHtml(s.id)}
@@ -1182,7 +1197,7 @@ function drawCoursePage() {
     <div class="lcard" data-term="${esc(v.term)}">
       <div class="face front">
         <div class="term">${esc(v.term)}<span class="pos">${esc(v.pos || "")}</span>
-          <button class="speak-btn" data-speak="${esc(v.term)}" title="朗读发音">🔊</button></div>
+          <button class="speak-btn" data-speak="${esc(v.term)}" title="朗读发音" aria-label="朗读发音">🔊</button></div>
         <div class="phon">${esc(v.phonetic || "")}</div>
         <div class="def" style="visibility:hidden"></div>
         <div class="lcard-actions">
@@ -1208,7 +1223,7 @@ function drawCoursePage() {
       const phrase = x.phrase || x.term || x.topic || "";
       return `
       <div class="hs-card">
-        <div class="hs-orig">${esc(phrase)}${phrase ? ` <button class="speak-btn" data-speak="${esc(phrase)}" title="朗读发音">🔊</button>` : ""}</div>
+        <div class="hs-orig">${esc(phrase)}${phrase ? ` <button class="speak-btn" data-speak="${esc(phrase)}" title="朗读发音" aria-label="朗读发音">🔊</button>` : ""}</div>
         <div class="hs-structure">${esc(x.meaning || x.explanation || x.note || "")}</div>
         ${x.usage ? `<div class="hs-breakdown">${esc(x.usage)}</div>` : ""}
         ${s ? `<div class="hs-jump"><span class="hs-snip">${esc(s.text.slice(0, 60))}</span></div>` : ""}
@@ -1306,6 +1321,51 @@ function drawCoursePage() {
   }
 }
 
+/* ---------------- dialog a11y plumbing ---------------- */
+/* Every dialog is one .cal-overlay. wireDialog() gives it the semantics the
+ * browser needs (role/aria-modal), keeps Tab inside it, and hands focus back to
+ * whatever opened it. Scroll locking is pure CSS — see
+ * `body:has(.cal-overlay) { overflow: hidden }` — so a missed .remove() can
+ * never leave the page permanently unscrollable. */
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+let __dialogObserver = null;
+
+function wireDialog(overlay, label) {
+  overlay.setAttribute("role", "dialog");
+  overlay.setAttribute("aria-modal", "true");
+  if (label) overlay.setAttribute("aria-label", label);
+  overlay.__returnFocus = document.activeElement;
+
+  overlay.addEventListener("keydown", (e) => {
+    if (e.key !== "Tab") return;
+    const items = [...overlay.querySelectorAll(FOCUSABLE)].filter((el) => el.offsetParent !== null);
+    if (!items.length) return;
+    const first = items[0], last = items[items.length - 1], active = document.activeElement;
+    if (!overlay.contains(active) || active === overlay) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+      return;
+    }
+    if (e.shiftKey && active === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus(); }
+  });
+
+  if (!__dialogObserver) {
+    __dialogObserver = new MutationObserver((records) => {
+      for (const r of records) {
+        for (const n of r.removedNodes) {
+          if (n.nodeType === 1 && n.classList && n.classList.contains("cal-overlay") && n.__returnFocus) {
+            const back = n.__returnFocus;
+            n.__returnFocus = null;
+            if (back.isConnected) { try { back.focus(); } catch {} }
+          }
+        }
+      }
+    });
+    __dialogObserver.observe(document.body, { childList: true });
+  }
+}
+
 /* ---------------- centered confirm / input dialogs ---------------- */
 /* All dialogs sit on .cal-overlay: ESC and mask click cancel, Enter submits
  * (input dialog). They replace the native prompt()/confirm() everywhere. */
@@ -1317,7 +1377,7 @@ function confirmDialog(title, message, onOk) {
   overlay.tabIndex = -1;   // focusable so the ESC keydown lands on the overlay
   overlay.innerHTML = `
     <div class="cal-panel confirm-panel" style="width:min(380px,92%)">
-      <div class="cal-head"><b>${esc(title)}</b><button class="cal-close">✕</button></div>
+      <div class="cal-head"><b>${esc(title)}</b><button class="cal-close" aria-label="关闭">✕</button></div>
       <div class="confirm-msg">${esc(message)}</div>
       <div class="form-actions" style="margin-top:16px">
         <button class="primary confirm-ok" style="flex:1">确定</button>
@@ -1332,7 +1392,10 @@ function confirmDialog(title, message, onOk) {
     if (e.key === "Escape") { e.preventDefault(); overlay.remove(); }
   });
   document.body.appendChild(overlay);
-  overlay.focus();
+  wireDialog(overlay, title);
+  // land on the confirm button so Enter does the obvious thing and the focus
+  // ring shows where the keyboard is
+  overlay.querySelector(".confirm-ok").focus();
 }
 
 function inputDialog(title, label, opts) {
@@ -1345,7 +1408,7 @@ function inputDialog(title, label, opts) {
     overlay.className = "cal-overlay";
     overlay.innerHTML = `
       <div class="cal-panel input-panel" style="width:min(380px,92%)">
-        <div class="cal-head"><b>${esc(title)}</b><button class="cal-close">✕</button></div>
+        <div class="cal-head"><b>${esc(title)}</b><button class="cal-close" aria-label="关闭">✕</button></div>
         <div class="input-label" style="margin-top:12px;color:var(--muted,#666);font-size:13px">${esc(label)}</div>
         <input class="input-field" type="${opts.password ? "password" : "text"}"
                placeholder="${esc(opts.placeholder || "")}" value="${esc(opts.value || "")}"
@@ -1366,6 +1429,7 @@ function inputDialog(title, label, opts) {
       else if (e.key === "Enter") { e.preventDefault(); done(input.value.trim()); }
     });
     document.body.appendChild(overlay);
+    wireDialog(overlay, title);
     input.focus();
     input.select();
   });
@@ -1380,7 +1444,7 @@ function choiceDialog(title, label, options, defaultValue) {
     overlay.className = "cal-overlay";
     overlay.innerHTML = `
       <div class="cal-panel input-panel" style="width:min(380px,92%)">
-        <div class="cal-head"><b>${esc(title)}</b><button class="cal-close">✕</button></div>
+        <div class="cal-head"><b>${esc(title)}</b><button class="cal-close" aria-label="关闭">✕</button></div>
         <div class="input-label" style="margin-top:12px;color:var(--muted,#666);font-size:13px">${esc(label)}</div>
         <select class="choice-field" style="width:100%;margin-top:8px">
           ${options.map((o) => `<option value="${esc(o.value)}" ${o.value === defaultValue ? "selected" : ""}>${esc(o.label)}</option>`).join("")}
@@ -1401,6 +1465,7 @@ function choiceDialog(title, label, options, defaultValue) {
       else if (e.key === "Enter") { e.preventDefault(); done(sel.value); }
     });
     document.body.appendChild(overlay);
+    wireDialog(overlay, title);
     sel.focus();
   });
 }
@@ -1479,6 +1544,7 @@ function openShareDialog(cid, title) {
   });
 
   document.body.appendChild(overlay);
+  wireDialog(overlay, "共享课程");
   input.focus();
   loadShares();
 }
@@ -1490,19 +1556,21 @@ function openMaterialPlayer(mid) {
   overlay.className = "cal-overlay";
   overlay.innerHTML = `
     <div class="cal-panel" style="width:min(720px,96%);padding:14px">
-      <div class="cal-head"><b>播放素材</b><button class="cal-close">✕</button></div>
+      <div class="cal-head"><b>播放素材</b><button class="cal-close" aria-label="关闭">✕</button></div>
       <video class="mat-player" src="/media/${encodeURIComponent(mid)}/material"
              controls autoplay style="width:100%;max-height:70vh;border-radius:8px;background:#000;margin-top:10px"></video>
     </div>`;
   const video = overlay.querySelector("video");
+  const closePlayer = () => { video.pause(); video.src = ""; overlay.remove(); };
   overlay.addEventListener("click", (e) => {
-    if (e.target === overlay || e.target.closest(".cal-close")) {
-      video.pause();
-      video.src = "";
-      overlay.remove();
-    }
+    if (e.target === overlay || e.target.closest(".cal-close")) closePlayer();
+  });
+  overlay.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.preventDefault(); closePlayer(); }
   });
   document.body.appendChild(overlay);
+  wireDialog(overlay, "播放素材");
+  overlay.querySelector(".cal-close").focus();
 }
 
 /* ================= Settings (model config) ================= */
@@ -3177,7 +3245,7 @@ function showLogDetail(e) {
   overlay.tabIndex = -1;
   overlay.innerHTML = `
     <div class="cal-panel" style="width:min(680px,94%)">
-      <div class="cal-head"><b>日志详情</b><button class="cal-close">✕</button></div>
+      <div class="cal-head"><b>日志详情</b><button class="cal-close" aria-label="关闭">✕</button></div>
       <div class="log-detail-grid">
         <div><span class="log-dk">时间</span>${esc((e.ts || "").replace("T", " ").slice(0, 19))}</div>
         <div><span class="log-dk">类别</span>${esc(e.category || "")}</div>
@@ -3199,6 +3267,7 @@ function showLogDetail(e) {
     if (ev.key === "Escape") { ev.preventDefault(); overlay.remove(); }
   });
   document.body.appendChild(overlay);
+  wireDialog(overlay, "日志详情");
   overlay.focus();
 }
 
@@ -3209,7 +3278,7 @@ async function showCourseLogs(cid) {
   overlay.tabIndex = -1;
   overlay.innerHTML = `
     <div class="cal-panel" style="width:min(760px,96%)">
-      <div class="cal-head"><b>课程日志 · ${esc(cid)}</b><button class="cal-close">✕</button></div>
+      <div class="cal-head"><b>课程日志 · ${esc(cid)}</b><button class="cal-close" aria-label="关闭">✕</button></div>
       <div class="course-log-list" style="max-height:60vh;overflow-y:auto;margin-top:10px">
         <div class="panel-empty">加载中…</div>
       </div>
@@ -3224,6 +3293,7 @@ async function showCourseLogs(cid) {
     if (ev.key === "Escape") { ev.preventDefault(); overlay.remove(); }
   });
   document.body.appendChild(overlay);
+  wireDialog(overlay, `课程日志 · ${cid}`);
   overlay.focus();
   const listEl = overlay.querySelector(".course-log-list");
   try {

@@ -1,18 +1,20 @@
 /* DeepRead — responsive, adaptive UI */
 :root {
+  color-scheme: light;
   --bg: #f5f6f8;
   --panel: #ffffff;
   --ink: #17202a;
   --ink-2: #52606d;
-  --ink-3: #97a1ac;
+  --ink-3: #6b7280;        /* 2.4:1 -> 4.5:1 on --bg */
   --line: #e6e9ee;
   --accent: #2563eb;
   --accent-hover: #1d4ed8;
   --accent-soft: #e8effd;
   --accent-ink: #1e40af;
-  --green: #16a34a;
-  --amber: #d97706;
-  --red: #dc2626;
+  --green: #15803d;        /* 3.3:1 -> 4.7:1 */
+  --amber: #92400e;        /* 3.2:1 -> 6.6:1 */
+  --red: #b91c1c;          /* 4.4:1 -> 6.0:1 */
+  --measure: 67ch;
   --radius: 12px;
   --radius-sm: 8px;
   --shadow: 0 1px 3px rgba(16, 24, 40, .07), 0 1px 2px rgba(16, 24, 40, .04);
@@ -896,12 +898,19 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
 /* misc */
 .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; vertical-align: middle; }
 @keyframes spin { to { transform: rotate(360deg); } }
+/* the live region is the fixed element; toasts stack inside it so a second
+   message never overlaps the first one still fading out */
+.toast-region {
+  position: fixed; bottom: clamp(16px, 4vh, 28px); left: 50%;
+  transform: translateX(-50%); z-index: 100;
+  display: flex; flex-direction: column; gap: 8px; align-items: center;
+  max-width: min(420px, 88vw); pointer-events: none;
+}
 .toast {
-  position: fixed; bottom: clamp(16px, 4vh, 28px); left: 50%; transform: translateX(-50%);
   background: #1f2933; color: #f9fafb; padding: 10px 20px; border-radius: 10px;
-  font-size: 13.5px; box-shadow: 0 6px 20px rgba(0,0,0,.25); z-index: 100;
-  max-width: min(420px, 88vw); text-align: center;
-  animation: fadein .2s ease;
+  font-size: 13.5px; box-shadow: 0 6px 20px rgba(0,0,0,.25);
+  text-align: center; animation: fadein .2s ease; pointer-events: auto;
+  max-width: 100%;
 }
 @keyframes fadein { from { opacity: 0; transform: translate(-50%, 8px); } }
 
@@ -1016,16 +1025,20 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
 /* dark mode via system preference */
 @media (prefers-color-scheme: dark) {
   :root {
+    color-scheme: dark;
     --bg: #14171c;
     --panel: #1d222b;
     --ink: #e6eaf0;
     --ink-2: #a6b0bb;
-    --ink-3: #6b7684;
+    --ink-3: #8b95a1;      /* 3.6:1 -> 5.9:1 on --bg */
     --line: #2b323d;
     --accent: #3b82f6;
     --accent-hover: #60a5fa;
     --accent-soft: #1e2a41;
     --accent-ink: #93b4f8;
+    --green: #4ade80;      /* the light-mode #15803d is unreadable on dark */
+    --amber: #fbbf24;
+    --red: #f87171;
   }
   .sidebar { background: #0c0e12; }
   .cp-left { background: #0c0e12; }
@@ -1172,4 +1185,97 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
   margin: 10px 0 0; padding: 10px 12px; background: #0f1115; color: #a8b3c4;
   border-radius: 8px; font-size: 12px; line-height: 1.6; overflow-x: auto;
   white-space: pre-wrap; word-break: break-all; max-height: 40vh; overflow-y: auto;
+}
+
+/* ================= a11y & reading pass (.design/ui-proposal.html §08) =================
+   Four things the audit found consistently: no visible keyboard focus, touch
+   targets under 44px, 150+ character lines on wide screens, and sentence tools
+   that only exist on :hover. All fixes here are additive — nothing is
+   restructured, no behaviour changes. */
+
+/* 1. visible keyboard focus (previously only inputs had any, and that one
+   used --accent-soft, which is nearly invisible) */
+a:focus-visible,
+button:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+input:focus, select:focus, textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* 2. touch targets. A blanket `button { min-height: 36px }` would also inflate
+   the inline ✕/🔊/model-row buttons and make every settings list look loose,
+   so desktop only lifts the three tools that were genuinely too small, and the
+   full 44px applies only where a finger is the input device. */
+.sent .s-tools button, .cal-close { min-height: 28px; }
+.speak-btn { min-height: 24px; }
+@media (pointer: coarse) {
+  button, input, select, textarea,
+  .sent [data-cal], .sent [data-edit] { min-height: 44px; }
+}
+
+/* 3. reading measure: the 精读 tab used to run the full width of the pane,
+   which is 150+ characters per line on a 2K display */
+#tab-panel[data-tab="read"] > .sent,
+.tab-panel[data-tab="read"] > .sent {
+  max-width: var(--measure);
+  margin-inline: auto;
+}
+
+/* 4. English body text gets a reading face and a 16px floor (was 15px at
+   <=420px). .zh sentences keep their own scale — serif Latin would fall back
+   awkwardly for CJK, so they are excluded. */
+.sent:not(.zh) .s-text {
+  font-family: Georgia, "Times New Roman", "Songti SC", "SimSun", serif;
+  font-size: clamp(16px, 0.32vw + 14.6px, 17.5px);
+  line-height: 1.75;
+}
+
+/* 5. sentence tools: reachable by keyboard (focus-within) and always visible
+   where hover does not exist. Kept hover-only on desktops — pinning them
+   permanently would sit on top of the timestamp row. */
+.sent:focus-within .s-tools { opacity: 1; }
+@media (hover: none), (pointer: coarse) {
+  .sent .s-tools {
+    position: static; opacity: 1; margin-top: 8px;
+    justify-content: flex-end;
+  }
+}
+
+/* 6. respect reduced-motion */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: .01ms !important;
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* 7. a modal locks page scroll — pure CSS so a dialog that is removed by any
+   path (✕ / mask / Esc / programmatic) can never leave the body stuck */
+body:has(.cal-overlay) { overflow: hidden; }
+
+/* 8. dark-mode parity for the pieces the system block never covered. These
+   are the only components still forcing light backgrounds in dark mode. */
+@media (prefers-color-scheme: dark) {
+  .prov-mini { background: linear-gradient(180deg, #1d222b 0%, #1a2436 100%); }
+  .prov-mini.on { background: var(--accent-soft); }
+  .badge.ready, .test-result.ok { background: #14532d; color: #86efac; }
+  .badge.error, .test-result.fail { background: #7f1d1d; color: #fca5a5; }
+  .badge.working { background: #78350f; color: #fcd34d; }
+  .mark-known {
+    background: #14532d !important; color: #86efac !important;
+    border-color: #22c55e !important;
+  }
+  .mark-unknown {
+    background: #7f1d1d !important; color: #fca5a5 !important;
+    border-color: #ef4444 !important;
+  }
+  .gen-fail { background: #2a1518; color: #fca5a5; }
+  .login-msg { background: #2a1518; color: #fca5a5; }
 }
