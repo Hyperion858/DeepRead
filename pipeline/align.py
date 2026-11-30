@@ -37,7 +37,8 @@ def _similarity(a: str, b: str) -> float:
 
 
 # fusion output authority, highest first (arbitrated = LLM-merged final text)
-_SOURCE_WEIGHT = {"arbitrated": 4, "embedded": 3, "caption": 3, "OCR": 2, "asr": 1}
+_SOURCE_WEIGHT = {"arbitrated": 4, "subtitle": 3, "embedded": 3, "caption": 3,
+                  "OCR": 2, "asr": 1}
 
 # A caption with no ASR sentence may fill a hole in the audio, but a hole
 # that wide is a silence, not a missed line: past this the caption is an
@@ -366,7 +367,8 @@ def embedded_trust(
     Five checks, one-vote veto — any violation means the track is not a
     faithful transcription of the speech:
       1. timestamps legal: finite, 0 <= start < end, starts ascending;
-      2. every cue is a plausible sentence (4..200 raw chars);
+      2. every cue is a plausible sentence (4..200 raw chars; downloaded CC
+         may be as short as one word);
       3. enough cues to cover the speech: >= max(3, 0.15 * asr sentence count);
       4. language consistent (>= 90% of cues share one language);
       5. time coverage >= 50% of the media (union of cue spans).
@@ -390,7 +392,10 @@ def embedded_trust(
         prev_start = s
         spans.append((s, e))
         text = str(c.get("text") or "").strip()
-        if not (4 <= len(text) <= 200):
+        # authored CC lines can be very short ("Yes.", "No."); burned-in OCR
+        # noise that short is what the lower bound protects against
+        min_len = 1 if c.get("source") == "subtitle" else 4
+        if not (min_len <= len(text) <= 200):
             return False
     if len(cues) < max(3, int(asr_count * 0.15)):
         return False
@@ -419,7 +424,11 @@ def _prep_cues(cues: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
         main, secondary = _split_bilingual(str(sub.get("text") or ""))
         if not _norm(main):
             continue
-        out.append({**sub, "text": main, "caption_translation": secondary,
+        # a sidecar Chinese track already supplied a translation; a bilingual
+        # cue that carries its own second line wins over it
+        out.append({**sub, "text": main,
+                    "caption_translation": (secondary
+                                            or str(sub.get("caption_translation") or "")),
                     "lang": detect_lang(main)})
     return out
 

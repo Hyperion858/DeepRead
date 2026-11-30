@@ -45,6 +45,7 @@ from pipeline.transcribe import (
 )
 from pipeline.align import fuse, embedded_trust
 from pipeline import backup as backup_mod
+from pipeline import cookies as cookies_mod
 from pipeline import health as health_mod
 from pipeline import logging_core
 from pipeline.runlog import RunLogStore
@@ -112,6 +113,7 @@ except (TypeError, ValueError):
 RUNLOG = RunLogStore(lambda: COURSES_DIR, keep=_RUNLOG_KEEP_ENV)
 
 health_mod.configure(DATA_DIR / "model_health.json")
+cookies_mod.configure(DATA_DIR)
 
 # auth database (users / sessions / ownership / grants) + first-run admin
 db.init_db()
@@ -126,7 +128,8 @@ _PUBLIC_PATHS = {"/", "/api/auth/login"}
 _PUBLIC_PREFIXES = ("/static/",)
 # Whole route groups reserved for the admin role. Centralised here so no
 # endpoint can accidentally omit the check.
-_ADMIN_PREFIXES = ("/api/config", "/api/backups", "/api/logs", "/api/admin")
+_ADMIN_PREFIXES = ("/api/config", "/api/backups", "/api/logs", "/api/admin",
+                   "/api/cookies")
 
 
 @app.middleware("http")
@@ -1079,10 +1082,12 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
                 set_stage(cid, "subtitles", "提取内嵌字幕轨…", 0.05)
                 embedded_lines = extract_subtitle_channel(media_path, cdir)
                 if not embedded_lines:
-                    set_stage(cid, "subtitles", "无内嵌字幕轨", 0.08)
+                    set_stage(cid, "subtitles", "无字幕轨（可到「导入设置」配置 cookies 下载 CC 字幕）", 0.08)
                 else:
+                    _src = ("下载字幕" if embedded_lines[0].get("source") == "subtitle"
+                            else "内嵌字幕轨")
                     set_stage(cid, "subtitles",
-                              f"内嵌字幕轨 {len(embedded_lines)} 条", 0.08)
+                              f"{_src} {len(embedded_lines)} 条", 0.08)
 
             # 2. ASR first: the transcript is the timeline backbone, and the
             # OCR sampling below is guided by where speech actually is
@@ -1215,7 +1220,7 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
             # 4. fusion: the audio owns the timeline, the captions own the
             #    words (pipeline/align.py::_fuse_asr_anchored). Embedded track
             #    beats OCR when it exists, so only one cue set is passed in.
-            log_event("runtime", f"通道结果：内嵌字幕 {len(embedded_lines)} 条 / OCR {len(ocr_lines)} 条 / ASR {len(asr_segments)} 段",
+            log_event("runtime", f"通道结果：字幕轨 {len(embedded_lines)} 条 / OCR {len(ocr_lines)} 条 / ASR {len(asr_segments)} 段",
                       course_id=cid)
             set_stage(cid, "aligning", f"融合 {len(embedded_lines) + len(ocr_lines)} 条字幕 + {len(asr_segments)} 段转写…", 0.9)
             segments = fuse(asr_segments, embedded_lines, ocr_lines, cfg=cfg)
@@ -1237,7 +1242,7 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
             append_runlog(cid, {
                 "stage": "fused", "level": "info",
                 "message": (f"融合完成：{len(segments)} 句"
-                            f"（内嵌 {len(embedded_lines)} / OCR {len(ocr_lines)} / ASR {len(asr_segments)}"
+                            f"（字幕轨 {len(embedded_lines)} / OCR {len(ocr_lines)} / ASR {len(asr_segments)}"
                             f"{_lag_note}）"),
                 "detail": _capped_detail({
                     "embedded": embedded_lines,
@@ -1342,6 +1347,46 @@ from pipeline import fetcher  # noqa: E402
 @app.get("/api/config")
 def get_config():
     return _masked_config(load_config())
+
+
+# ---------------------------------------------------------------- platform cookies
+# Admin-only through _ADMIN_PREFIXES.  Values are write-only: the status
+# endpoint returns counts/domains/timestamps, never a cookie value.
+
+@app.get("/api/cookies")
+def list_cookies():
+    return {"platforms": cookies_mod.status_all()}
+
+
+@app.put("/api/cookies/{platform}")
+async def save_cookie(platform: str, request: Request):
+    if platform not in cookies_mod.PLATFORMS:
+        raise HTTPException(404, "未知平台")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    text = body.get("text") or body.get("content") or ""
+    if not isinstance(text, str) or not text.strip():
+        raise HTTPException(400, "请粘贴 Cookie 内容")
+    try:
+        st = cookies_mod.save(platform, text)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    # audit only metadata — never the cookie value itself
+    _audit(request, "action", f"更新 {st['label']} Cookies（{st['count']} 条）")
+    return {"ok": True, "status": st}
+
+
+@app.delete("/api/cookies/{platform}")
+def delete_cookie(platform: str, request: Request):
+    if platform not in cookies_mod.PLATFORMS:
+        raise HTTPException(404, "未知平台")
+    label = cookies_mod.PLATFORMS[platform]["label"]
+    existed = cookies_mod.delete(platform)
+    if existed:
+        _audit(request, "action", f"清除 {label} Cookies")
+    return {"ok": True, "deleted": existed}
 
 
 # Which provider kinds a role can actually drive. chat / vision always go
@@ -1930,6 +1975,8 @@ def material_payload(mat: dict[str, Any]) -> dict[str, Any]:
         "created_at": mat.get("created_at", ""),
         "note": mat.get("note", ""),
         "last_channels": mat.get("last_channels", []),
+        "subtitles": mat.get("subtitles", []),
+        "subtitle_count": mat.get("subtitle_count", len(mat.get("subtitles") or [])),
     }
 
 
@@ -2036,6 +2083,7 @@ def _download_material(mid: str, url: str) -> None:
                                   progress_cb=lambda p, msg: None,
                                   should_cancel=lambda: bool(job and job.cancelled))
         media_path = result["path"]
+        subtitles = list(result.get("subtitles") or [])
         mat.update({
             "title": result["title"] or url,
             "filename": media_path.name,
@@ -2043,10 +2091,16 @@ def _download_material(mid: str, url: str) -> None:
             "kind": result["kind"],
             "duration": result.get("duration") or 0,
             "status": "ready",
+            "subtitles": subtitles,
+            "subtitle_count": len(subtitles),
         })
         write_json(mdir / "material.json", mat)
+        _langs = result.get("subtitle_langs") or []
+        _sub_note = (f"字幕文件 {len(subtitles)} 个" if subtitles else
+                     (f"平台有字幕（{', '.join(_langs)}）但未下载，请检查登录 cookies"
+                      if _langs else "无字幕"))
         log_event("material", f"素材下载完成「{mat.get('title', '')}」",
-                  detail=f"{media_path.name} {result.get('duration', 0):.0f}s")
+                  detail=f"{media_path.name} {result.get('duration', 0):.0f}s · {_sub_note}")
     except Exception as exc:  # noqa: BLE001
         mat = read_json(mdir / "material.json", {}) or {}
         mat["status"] = "error"
@@ -2077,12 +2131,66 @@ def material_reimport(mid: str, request: Request):
         raise HTTPException(400, "请输入合法链接（需以 http:// 或 https:// 开头）")
     if mat.get("status") == "downloading":
         raise HTTPException(409, "该素材正在下载中")
+    # a fresh import should not silently keep a stale sidecar from the last
+    # attempt (it could belong to a different cut of the video)
+    for old in mdir.glob("media.*"):
+        if old.suffix.lower() in {".srt", ".vtt"}:
+            try:
+                old.unlink()
+            except OSError:
+                pass
     mat.update({"status": "downloading", "error": "", "title": "正在获取视频信息…",
-                "filename": "", "media_path": "", "duration": 0})
+                "filename": "", "media_path": "", "duration": 0,
+                "subtitles": [], "subtitle_count": 0})
     write_json(mdir / "material.json", mat)
     threading.Thread(target=_download_material, args=(mid, url), daemon=True).start()
     _audit(request, "material", "重试导入素材", detail=url)
     return {"ok": True}
+
+
+@app.post("/api/materials/{mid}/subtitles")
+def material_subtitles(mid: str, request: Request):
+    """Download only the CC subtitles for an existing link material.
+
+    Lets the user add cookies after importing a video and then pull its
+    subtitles without re-downloading (or losing) the media.
+    """
+    user = _user(request)
+    if not auth.can_view_material(user, mid):
+        raise HTTPException(403, "无权访问该素材")
+    mdir = material_dir(mid)
+    mat = read_json(mdir / "material.json", {}) or {}
+    if not mat:
+        raise HTTPException(404, "素材不存在")
+    if mat.get("status") == "downloading":
+        raise HTTPException(409, "素材还在下载中")
+    url = (mat.get("source_url") or "").strip()
+    if not url or not _valid_source_url(url):
+        raise HTTPException(400, "该素材没有可用的原始链接")
+    course_id = mat.get("course_id") or ""
+    if course_id:
+        cstatus = read_json(COURSES_DIR / course_id / "status.json", {}) or {}
+        if cstatus.get("stage") in ("uploaded", "downloading", "transcribing",
+                                    "subtitles", "ocr", "channels", "aligning",
+                                    "generating"):
+            raise HTTPException(409, "课程正在生成中，完成后再下载字幕")
+    try:
+        result = fetcher.download_subtitles(url, mdir, "media")
+    except Exception as exc:  # noqa: BLE001 — surface yt-dlp/network failure to the UI
+        raise HTTPException(502, str(exc))
+    files = list(result.get("subtitles") or [])
+    if not files:
+        raise HTTPException(
+            404,
+            "未获取到 CC 字幕：该视频可能没有 CC 字幕；B站 / YouTube 通常需要先在"
+            "「导入设置」配置对应平台的登录 cookies")
+    mat["subtitles"] = files
+    mat["subtitle_count"] = len(files)
+    write_json(mdir / "material.json", mat)
+    _audit(request, "material", f"下载 CC 字幕「{mat.get('title', mid)}」",
+           detail=f"{len(files)} 个文件 · 语言 {', '.join(result.get('subtitle_langs') or [])}")
+    return {"ok": True, "subtitles": files, "count": len(files),
+            "langs": result.get("subtitle_langs") or []}
 
 
 @app.post("/api/materials/{mid}/rename")

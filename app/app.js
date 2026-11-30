@@ -101,6 +101,7 @@ const NAV = [
   { hash: "#/courses",    key: "courses",   icon: "📚", label: "课程库",     adminOnly: false },
   { hash: "#/settings",   key: "settings",  icon: "🧠", label: "模型配置",   adminOnly: true },
   { hash: "#/transcribe", key: "transcribe", icon: "🎙", label: "转写设置",  adminOnly: true },
+  { hash: "#/import",     key: "import",    icon: "🔑", label: "导入设置",   adminOnly: true },
   { hash: "#/backup",     key: "backup",    icon: "💾", label: "备份恢复",   adminOnly: true },
   { hash: "#/logs",       key: "logs",      icon: "📋", label: "日志",       adminOnly: true },
   { hash: "#/admin",      key: "admin",     icon: "👥", label: "用户管理",   adminOnly: true },
@@ -274,6 +275,7 @@ function route() {
   if (hash.startsWith("#/logs")) return isAdmin() ? renderLogs() : renderHome();
   if (hash.startsWith("#/settings")) return isAdmin() ? renderSettings() : renderHome();
   if (hash.startsWith("#/transcribe")) return isAdmin() ? renderTranscribeSettings() : renderHome();
+  if (hash.startsWith("#/import")) return isAdmin() ? renderImportSettings() : renderHome();
   if (hash.startsWith("#/admin")) return isAdmin() ? renderAdmin() : renderHome();
   return renderHome();
 }
@@ -376,6 +378,27 @@ function highlightFromHash() {
   });
 }
 
+function materialPlatform(url) {
+  if (!url) return { label: "本地上传", upload: true };
+  let host = "";
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch (_) {
+    return { label: "其他", upload: false };
+  }
+  const own = (domain) => host === domain || host.endsWith("." + domain);
+  if (own("douyin.com") || own("iesdouyin.com")) {
+    return { label: "抖音", upload: false };
+  }
+  if (own("bilibili.com") || own("b23.tv")) {
+    return { label: "B站", upload: false };
+  }
+  if (own("youtube.com") || own("youtu.be")) {
+    return { label: "YouTube", upload: false };
+  }
+  return { label: "其他", upload: false };
+}
+
 async function refreshMaterials() {
   const wrap = document.getElementById("material-list");
   if (!wrap) return;
@@ -388,30 +411,38 @@ async function refreshMaterials() {
       wrap.innerHTML = `<div class="panel-empty">还没有素材，上传文件或粘贴链接添加</div>`;
       return;
     }
-    // .mat-table = fixed layout + these th widths (see styles.css) so all 7
-    // columns fit one screen; the title column carries no width and absorbs
-    // whatever is left. Keep every <th> in sync with the <td> order below.
+    // .mat-table = fixed layout + these percentage columns (see styles.css) so
+    // all 8 columns fit one screen and the title keeps the largest share.
+    // Keep every <th> in sync with the <td> order below.
     wrap.innerHTML = `<div class="table-scroll"><table class="bk-table mat-table">
-      <tr><th>标题</th><th style="width:48px">类型</th><th style="width:90px">大小</th><th style="width:126px">添加时间</th><th style="width:52px">来源</th><th style="width:78px">状态</th><th style="width:168px"></th></tr>` +
+      <colgroup>
+        <col style="width:33%"><col style="width:7%"><col style="width:8%"><col style="width:12%">
+        <col style="width:8%"><col style="width:7%"><col style="width:10%"><col style="width:15%">
+      </colgroup>
+      <tr><th>标题</th><th>类型</th><th>大小</th><th>添加时间</th><th>平台</th><th>方式</th><th>状态</th><th></th></tr>` +
       list.map((m) => {
         const statusLabel = { ready: "就绪", downloading: "下载中", error: "下载失败" }[m.status || "ready"] || "就绪";
         const downloading = m.status === "downloading";
+        const platform = materialPlatform(m.source_url);
         return `
       <tr data-mid="${esc(m.id)}">
         <td class="mat-title-cell"><div class="trow">
           ${m.course_id ? `<a class="badge ready" style="text-decoration:none;vertical-align:middle;margin-right:8px" href="#/course/${esc(m.course_id)}">已有课程 →</a>` : ""}<span class="mat-title">${esc(m.title)}</span>
+          ${m.subtitle_count ? `<span class="badge ready" style="text-decoration:none;vertical-align:middle" title="已下载 ${m.subtitle_count} 个字幕文件">CC ${m.subtitle_count}</span>` : ""}
           <button class="mat-rename" data-rename="${esc(m.id)}" title="重命名">✎ 改名</button>
           ${m.media_exists ? `<a class="mat-play" data-play="${esc(m.id)}" href="#" title="播放">▶ 播放</a>` : ""}
         </div></td>
         <td>${m.kind === "audio" ? "音频" : "视频"}</td>
         <td>${m.size_mb} MB</td>
         <td>${fmtCNTime(m.created_at)}</td>
+        <td><span class="mat-platform${platform.upload ? " muted" : ""}">${platform.label}</span></td>
         <td>${m.source_url ? `<a href="${esc(m.source_url)}" target="_blank" rel="noopener" style="color:var(--accent)">链接</a>` : "上传"}</td>
         <td>${downloading ? '<span class="spinner"></span> ' : ""}<span class="${m.status === "error" ? "flag-uncertain" : ""}" title="${esc(m.error || "")}">${statusLabel}${m.error ? " · " + esc(m.error.slice(0, 60)) : ""}</span></td>
         <td class="mat-act-cell"><div class="arow">
           ${m.course_id && m.media_exists ? `<a class="badge ready" style="text-decoration:none" href="#/course/${esc(m.course_id)}?hl=material">查看课程 →</a>` : ""}
           ${!m.course_id && !downloading && m.status !== "error" ? `<button class="primary" data-genc="${esc(m.id)}" ${m.media_exists ? "" : "disabled"}>生成课程</button>` : ""}
           ${m.status === "error" ? `<button data-reimport="${esc(m.id)}" title="用原链接重新导入">↻ 重试导入</button>` : ""}
+          ${m.source_url && !downloading && m.status !== "error" ? `<button data-subs="${esc(m.id)}" title="从平台下载/更新 CC 字幕（需先在导入设置配置 cookies）">⤓ CC</button>` : ""}
           ${m.media_exists && m.course_id && m.status !== "error" ? `<button data-regen="${esc(m.course_id)}" title="重新生成课程">↻</button>` : ""}
           <button class="danger" data-del="${esc(m.id)}">删除</button>
         </div></td>
@@ -439,6 +470,22 @@ async function refreshMaterials() {
             .then(() => toast("重新生成已开始"))
             .catch((err) => toast(err.message));
         });
+      };
+    });
+    wrap.querySelectorAll("[data-subs]").forEach((btn) => {
+      btn.onclick = async () => {
+        const old = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "下载中…";
+        try {
+          const res = await api(`/api/materials/${btn.dataset.subs}/subtitles`, { method: "POST" });
+          toast(`已下载 ${res.count} 个字幕文件，生成/重新生成课程后生效`, 4200);
+          refreshMaterials();
+        } catch (err) {
+          toast(err.message, 5200);
+          btn.disabled = false;
+          btn.textContent = old;
+        }
       };
     });
     wrap.querySelectorAll("[data-reimport]").forEach((btn) => {
@@ -1355,6 +1402,7 @@ function drawCoursePage() {
       const flags = [];
       if (s.edited) flags.push(`<span class="s-flags flag-embedded" title="已手动修正">✎ 已修正</span>`);
       if (s.uncertain) flags.push(`<span class="s-flags flag-uncertain" title="字幕轨与转写不一致，建议对照原声确认">⚠ 不确定</span>`);
+      if (s.source === "subtitle" && !s.uncertain) flags.push(`<span class="s-flags flag-embedded" title="取自下载的 CC 字幕">CC 字幕</span>`);
       if (s.source === "embedded" && !s.uncertain) flags.push(`<span class="s-flags flag-embedded" title="取自内嵌字幕轨">内嵌字幕</span>`);
       if (s.source === "OCR" && !s.uncertain) flags.push(`<span class="s-flags flag-embedded" title="取自画面 OCR 字幕">OCR 字幕</span>`);
       if (s.source === "arbitrated" && !s.uncertain) flags.push(`<span class="s-flags flag-embedded" title="字幕与转写由模型仲裁合并">已仲裁</span>`);
@@ -3281,6 +3329,171 @@ function renderTranscribeSettings() {
   document.getElementById("tr-save-cache").onclick = () => saveSection("cache");
 
   init();
+}
+
+/* ================= Import settings (platform cookies) ================= */
+const COOKIE_ICONS = { douyin: "🎵", bilibili: "📺", youtube: "▶️" };
+
+function renderImportSettings() {
+  document.title = "导入设置 · DeepRead";
+  $app.innerHTML = shell("import", `
+    <div class="page page-narrow">
+      <h1>导入设置</h1>
+
+      <div class="cfg-card">
+        <div class="cfg-card-head">
+          <span class="cfg-card-title">🔑 平台 Cookies</span>
+          <span class="cfg-card-sub">下载 B站 CC 双语字幕、YouTube 字幕、需要登录的抖音视频时自动使用。
+            Cookie 只保存在服务器的 data/cookies/，保存后不会回显内容。</span>
+        </div>
+        <div class="cookie-list" id="cookie-list">
+          <div class="panel-empty" style="padding:14px">读取中…</div>
+        </div>
+      </div>
+
+      <div class="cfg-card">
+        <div class="cfg-card-head"><span class="cfg-card-title">📖 如何获取</span></div>
+        <div class="cookie-help">
+          <p><b>B站 / YouTube：</b>在浏览器登录对应网站，安装 Cookie-Editor 一类扩展，
+            选择 Export → 复制 JSON，粘贴到上方对应平台的「粘贴」窗口；也可以直接上传导出的
+            cookies.txt。B站 CC 字幕必须有 <code>SESSDATA</code>，否则平台不会返回字幕列表。</p>
+          <p><b>抖音：</b>登录 douyin.com 后导出 cookies（含 <code>sessionid</code>）。公开视频不配置也能下载，
+            配置后风控失败更少。</p>
+          <p><b>接入流程：</b>保存 cookies → 到素材库对链接素材点「⤓ CC」单独下载字幕
+            → 再点「↻」重新生成课程。生成时字幕会优先于画面 OCR，并自动带上官方中文翻译。</p>
+          <p class="cal-hint">安全提示：Cookie 等同于登录态，请只在自己的服务器使用，不要粘贴到公共环境。</p>
+        </div>
+      </div>
+    </div>`);
+
+  const listEl = document.getElementById("cookie-list");
+
+  function stateHtml(p) {
+    if (!p.configured) return `<span class="cookie-state">未配置</span>`;
+    if (p.has_login) return `<span class="cookie-state ok">已配置 · ${p.count} 条</span>`;
+    return `<span class="cookie-state warn" title="${esc((p.warnings || [])[0] || "")}">已配置 · 未含登录态</span>`;
+  }
+
+  async function loadCookies() {
+    try {
+      const data = await api("/api/cookies");
+      listEl.innerHTML = (data.platforms || []).map((p) => `
+        <div class="cookie-row">
+          <div class="cookie-main">
+            <span class="cookie-icon">${COOKIE_ICONS[p.platform] || "🔑"}</span>
+            <div class="cookie-text">
+              <div class="cookie-name">${esc(p.label)}</div>
+              <div class="cookie-sub">${esc(p.hint)}</div>
+              ${p.configured ? `<div class="cookie-meta">${p.count} 条 · ${p.domains.map(esc).join(", ")}${p.updated_at ? " · 更新于 " + fmtCNTime(p.updated_at) : ""}</div>` : ""}
+              ${p.configured && !p.has_login && p.warnings?.length ? `<div class="cookie-warn">${esc(p.warnings[0])}</div>` : ""}
+            </div>
+          </div>
+          <div class="cookie-actions">
+            ${stateHtml(p)}
+            <button class="primary" data-cookie-edit="${esc(p.platform)}">${p.configured ? "更新" : "粘贴"}</button>
+            ${p.configured ? `<button class="danger" data-cookie-del="${esc(p.platform)}">清除</button>` : ""}
+          </div>
+        </div>`).join("");
+
+      listEl.querySelectorAll("[data-cookie-edit]").forEach((btn) => {
+        btn.onclick = () => {
+          const p = (data.platforms || []).find((x) => x.platform === btn.dataset.cookieEdit);
+          if (p) openCookieDialog(p, loadCookies);
+        };
+      });
+      listEl.querySelectorAll("[data-cookie-del]").forEach((btn) => {
+        btn.onclick = () => {
+          const p = (data.platforms || []).find((x) => x.platform === btn.dataset.cookieDel);
+          if (!p) return;
+          confirmDialog(`清除 ${p.label} Cookies`, "清除后，下载将不再携带该平台登录态。确定清除？", async () => {
+            try {
+              await api(`/api/cookies/${p.platform}`, { method: "DELETE" });
+              toast(`${p.label} Cookies 已清除`);
+              loadCookies();
+            } catch (err) { toast(err.message); }
+          });
+        };
+      });
+    } catch (err) {
+      listEl.innerHTML = `<div class="panel-empty" style="padding:14px">${esc(err.message || "读取失败")}</div>`;
+    }
+  }
+
+  loadCookies();
+}
+
+function openCookieDialog(profile, onSaved) {
+  document.querySelectorAll(".cal-overlay").forEach((el) => el.remove());
+  const overlay = document.createElement("div");
+  overlay.className = "cal-overlay";
+  overlay.tabIndex = -1;
+  overlay.innerHTML = `
+    <div class="cal-panel cookie-panel" style="width:min(760px,96%)">
+      <div class="cal-head">
+        <b>${COOKIE_ICONS[profile.platform] || "🔑"} ${esc(profile.label)} Cookies</b>
+        <button class="cal-close" aria-label="关闭">✕</button>
+      </div>
+      <div class="cal-hint" style="margin-top:6px">
+        支持 Netscape cookies.txt、Cookie-Editor 导出的 JSON，或 <code>a=b; c=d</code> 格式。
+        保存后内容不会回显，只能更新或清除。
+      </div>
+      <textarea id="cookie-text" class="cookie-textarea" spellcheck="false"
+        placeholder="# Netscape HTTP Cookie File&#10;.bilibili.com&#9;TRUE&#9;/&#9;TRUE&#9;0&#9;SESSDATA&#9;…"></textarea>
+      <div class="cookie-file-row">
+        <label class="cookie-file-btn">从文件读取<input type="file" id="cookie-file"
+          accept=".txt,.json,text/plain,application/json" hidden></label>
+        <span id="cookie-file-name" class="cal-hint"></span>
+      </div>
+      <div class="form-actions" style="margin-top:12px">
+        <button class="primary" id="cookie-save" style="flex:1">保存</button>
+        <button class="cal-close" style="flex-shrink:0">取消</button>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  wireDialog(overlay, `${profile.label} Cookies`);
+
+  const ta = overlay.querySelector("#cookie-text");
+  const btn = overlay.querySelector("#cookie-save");
+  const fileInput = overlay.querySelector("#cookie-file");
+  const fileName = overlay.querySelector("#cookie-file-name");
+
+  overlay.addEventListener("click", (e) => {
+    if (e.target === overlay || e.target.closest(".cal-close")) overlay.remove();
+  });
+  overlay.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.preventDefault(); overlay.remove(); }
+  });
+  fileInput.onchange = async () => {
+    const file = fileInput.files?.[0];
+    if (!file) return;
+    try {
+      ta.value = await file.text();
+      fileName.textContent = `已读取 ${file.name}`;
+    } catch {
+      toast("读取文件失败");
+    }
+  };
+  btn.onclick = async () => {
+    const text = ta.value.trim();
+    if (!text) { toast("请先粘贴或选择 Cookie 文件"); ta.focus(); return; }
+    btn.disabled = true;
+    const old = btn.textContent;
+    btn.textContent = "保存中…";
+    try {
+      const res = await api(`/api/cookies/${profile.platform}`, {
+        method: "PUT", body: JSON.stringify({ text }),
+      });
+      overlay.remove();
+      toast(`${profile.label} Cookies 已保存`);
+      if (res.status?.warnings?.length) toast(res.status.warnings[0], 5200);
+      onSaved?.();
+    } catch (err) {
+      toast(err.message, 5200);
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  };
+  ta.focus();
 }
 
 /* ================= Backup ================= */

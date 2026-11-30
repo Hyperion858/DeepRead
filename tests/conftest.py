@@ -76,6 +76,7 @@ def app_api(tmp_path, monkeypatch):
         monkeypatch.setattr(server, "DATA_DIR", tmp_path)
         server.logging_core.configure(tmp_path)
         server.health_mod.configure(tmp_path / "model_health.json")
+        server.cookies_mod.configure(tmp_path)
         db.init_db()          # idempotent; covers a server already in sys.modules
         if db.get_user_by_name(ADMIN_NAME) is None:
             db.create_user(ADMIN_NAME, auth.hash_password(ADMIN_PASS), "admin")

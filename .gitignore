@@ -14,3 +14,4 @@ __pycache__/
 
 # WorkBuddy project data (memory logs etc.) — local only
 .workbuddy/
+.design/
