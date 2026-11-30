@@ -23,7 +23,6 @@ CREATE TABLE IF NOT EXISTS users (
     username      TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
     role          TEXT NOT NULL DEFAULT 'user',
-    display_name  TEXT NOT NULL DEFAULT '',
     disabled      INTEGER NOT NULL DEFAULT 0,
     created_at    TEXT NOT NULL
 );
@@ -59,6 +58,12 @@ def init_db() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with connect() as conn:
         conn.executescript(SCHEMA)
+        # one-time cleanup: display_name was removed from the schema; older
+        # databases still carry the column. Drop it in place (SQLite 3.35+),
+        # no data migration needed — the value was never used for auth.
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+        if "display_name" in cols:
+            conn.execute("ALTER TABLE users DROP COLUMN display_name")
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (key, value))
         conn.commit()
@@ -88,16 +93,15 @@ def transaction() -> Iterator[sqlite3.Connection]:
 
 # ---------------------------------------------------------------- users
 
-def create_user(username: str, password_hash: str, role: str,
-                display_name: str = "") -> dict[str, Any]:
+def create_user(username: str, password_hash: str, role: str) -> dict[str, Any]:
     uid = secrets.token_hex(8)
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
     with transaction() as conn:
         conn.execute(
-            "INSERT INTO users(id, username, password_hash, role, display_name, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (uid, username, password_hash, role, display_name, now),
+            "INSERT INTO users(id, username, password_hash, role, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (uid, username, password_hash, role, now),
         )
     return get_user(uid)  # type: ignore[return-value]
 
@@ -113,7 +117,7 @@ def get_user_by_name(username: str) -> dict[str, Any] | None:
 
 
 def list_users() -> list[dict[str, Any]]:
-    rows = connect().execute("SELECT id, username, role, display_name, disabled, created_at "
+    rows = connect().execute("SELECT id, username, role, disabled, created_at "
                              "FROM users ORDER BY created_at").fetchall()
     return [dict(r) for r in rows]
 
@@ -288,10 +292,10 @@ def import_from_backup(snapshot: dict[str, Any]) -> None:
             conn.execute(f"DELETE FROM {table}")
         for u in snapshot.get("users", []):
             conn.execute(
-                "INSERT INTO users(id, username, password_hash, role, display_name, disabled, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO users(id, username, password_hash, role, disabled, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 (u["id"], u["username"], u["password_hash"], u["role"],
-                 u.get("display_name", ""), u.get("disabled", 0), u["created_at"]),
+                 u.get("disabled", 0), u["created_at"]),
             )
         for row in snapshot.get("material_owner", []):
             conn.execute("INSERT INTO material_owner(material_id, user_id) VALUES (?, ?)",

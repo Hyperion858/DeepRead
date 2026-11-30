@@ -9,7 +9,7 @@ const state = {
   tab: "read",
   abLoop: null,
   pollTimer: null,
-  user: null,  // logged-in user {id, username, role, display_name}
+  user: null,  // logged-in user {id, username, role}
 };
 
 const isAdmin = () => state.user?.role === "admin";
@@ -118,7 +118,7 @@ function shell(activeKey, contentHtml) {
         </a>`).join("")}
       </nav>
       <div class="user-box">
-        <div class="user-name">${esc(u.display_name || u.username || "")}</div>
+        <div class="user-name">${esc(u.username || "")}</div>
         <div class="user-role">${u.role === "admin" ? "管理员" : "用户"}</div>
         <button id="btn-logout" class="btn-logout">退出登录</button>
       </div>

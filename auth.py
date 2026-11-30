@@ -150,6 +150,6 @@ def bootstrap_admin() -> dict[str, Any] | None:
     existing = db.get_user_by_name(username)
     if existing:
         return existing  # never reset an existing password on restart
-    admin = db.create_user(username, hash_password(password), "admin", "管理员")
+    admin = db.create_user(username, hash_password(password), "admin")
     db.migrate_legacy_owners(admin["id"])
     return admin

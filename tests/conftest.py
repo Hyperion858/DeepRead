@@ -77,7 +77,7 @@ def app_api(tmp_path, monkeypatch):
         server.health_mod.configure(tmp_path / "model_health.json")
         db.init_db()          # idempotent; covers a server already in sys.modules
         if db.get_user_by_name(ADMIN_NAME) is None:
-            db.create_user(ADMIN_NAME, auth.hash_password(ADMIN_PASS), "admin", "QA")
+            db.create_user(ADMIN_NAME, auth.hash_password(ADMIN_PASS), "admin")
         with TestClient(server.app) as client:
             resp = client.post("/api/auth/login",
                                json={"username": ADMIN_NAME, "password": ADMIN_PASS})

@@ -240,7 +240,7 @@ async def login(request: Request):
     _clear_login_failures(key)
     resp = JSONResponse({"ok": True, "user": {
         "id": user["id"], "username": user["username"],
-        "role": user["role"], "display_name": user.get("display_name", ""),
+        "role": user["role"],
     }})
     auth.issue_login(resp, user["id"])
     return resp
@@ -259,8 +259,7 @@ def logout(request: Request):
 @app.get("/api/auth/me")
 def me(request: Request):
     u = _user(request)
-    return {"id": u["id"], "username": u["username"], "role": u["role"],
-            "display_name": u.get("display_name", "")}
+    return {"id": u["id"], "username": u["username"], "role": u["role"]}
 
 
 # ---------------------------------------------------------------- API: admin
@@ -303,10 +302,9 @@ async def admin_create_user(request: Request):
         raise HTTPException(400, "用户名和密码不能为空")
     if db.get_user_by_name(username):
         raise HTTPException(409, "用户名已存在")
-    user = db.create_user(username, auth.hash_password(password), role,
-                          (body.get("display_name") or "").strip())
+    user = db.create_user(username, auth.hash_password(password), role)
     log_event("action", f"创建用户「{username}」({role})")
-    return {k: user[k] for k in ("id", "username", "role", "display_name", "disabled")}
+    return {k: user[k] for k in ("id", "username", "role", "disabled")}
 
 
 @app.put("/api/admin/users/{uid}")
@@ -327,10 +325,6 @@ async def admin_update_user(uid: str, request: Request):
         if target["username"] == auth.admin_username() and role != "admin":
             raise HTTPException(400, "不能降级内置管理员")
         db.set_user_role(uid, role)
-    if "display_name" in body:
-        with db.transaction() as conn:
-            conn.execute("UPDATE users SET display_name = ? WHERE id = ?",
-                         (str(body["display_name"]), uid))
     if body.get("password"):
         db.set_user_password(uid, auth.hash_password(body["password"]))
         db.delete_sessions_for_user(uid)
@@ -2426,7 +2420,6 @@ def _grantee_rows(cid: str) -> list[dict[str, Any]]:
         rows.append({
             "user_id": uid,
             "username": u["username"],
-            "display_name": u.get("display_name", ""),
             "disabled": bool(u.get("disabled")),
         })
     rows.sort(key=lambda r: r["username"])
