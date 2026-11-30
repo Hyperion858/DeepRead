@@ -169,36 +169,42 @@ def sidecar_cues(media_path: Path, main_lang: str = "en") -> list[dict[str, Any]
 
 
 def display_cues(media_path: Path, main_lang: str = "en") -> list[dict[str, Any]]:
-    """Bilingual cues for the player, straight from the downloaded tracks.
+    """Bilingual cues for the player, timed by the video's own language.
 
-    Uses the Chinese track's timing (the platform authored it as one readable
-    block) and pulls in every English cue whose midpoint falls inside it, so a
-    Chinese block that covers two English cues still shows both halves.  When
-    only one language was downloaded, that track is returned as-is.
+    The English track drives the timeline (the video is English, and its cues
+    are the spoken sentence boundaries); each English cue borrows the Chinese
+    cue that overlaps it most.  When one Chinese block covers two English
+    cues, both English cues carry that translation rather than being collapsed
+    into a single Chinese-timed block.  A single-language download is returned
+    as-is.
     """
     tracks = _sidecar_tracks(media_path)
     main = [dict(c) for c in (tracks.get(main_lang) or {}).get("cues", [])]
     other_lang = "zh" if main_lang != "zh" else "en"
     other = [dict(c) for c in (tracks.get(other_lang) or {}).get("cues", [])]
-    if main and other:
+    if main:
         out: list[dict[str, Any]] = []
-        for cue in other:
-            lo, hi = cue["start"] - 0.3, cue["end"] + 0.3
-            parts = [c["text"].strip() for c in main
-                     if lo <= (c["start"] + c["end"]) / 2 <= hi]
-            if not parts:
-                continue
+        for cue in main:
+            start, end = cue["start"], cue["end"]
+            dur = end - start
+            text, best = "", 0.0
+            for tr in other:
+                overlap = min(end, tr["end"]) - max(start, tr["start"])
+                if overlap <= 0 or dur <= 0:
+                    continue
+                cov = overlap / dur
+                if cov > best:
+                    text, best = tr["text"].strip(), cov
             out.append({
-                "start": cue["start"], "end": cue["end"],
-                "text": " ".join(p for p in parts if p),
-                "translation": cue["text"].strip(),
+                "start": start, "end": end,
+                "text": cue["text"].strip(),
+                "translation": text if best >= 0.5 else "",
                 "lang": main_lang,
             })
-        if out:
-            return out
+        return out
     return [{"start": c["start"], "end": c["end"], "text": c["text"],
              "translation": c.get("caption_translation", ""), "lang": main_lang}
-            for c in (main or other)]
+            for c in other]
 
 
 def extract_subtitle_channel(media_path: Path, course_dir: Path,

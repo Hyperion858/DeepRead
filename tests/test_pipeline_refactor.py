@@ -328,7 +328,7 @@ def test_probe_caption_heuristic_rejects_meta_and_accepts_dialogue():
 # downloaded CC tracks shown in the player
 # --------------------------------------------------------------------------
 
-def test_display_cues_merge_two_english_cues_under_one_chinese_block(tmp_path):
+def test_display_cues_follow_english_timing_with_chinese_translation(tmp_path):
     (tmp_path / "media.mp4").write_bytes(b"")
     (tmp_path / "media.en.srt").write_text(
         "1\n00:00:01,000 --> 00:00:02,000\nHello there.\n\n"
@@ -340,10 +340,14 @@ def test_display_cues_merge_two_english_cues_under_one_chinese_block(tmp_path):
         "2\n00:00:04,000 --> 00:00:05,000\n很高兴见到你。\n\n",
         encoding="utf-8")
     cues = subs.display_cues(tmp_path / "media.mp4")
-    assert cues[0]["text"] == "Hello there. How are you today?"
+    # one cue per English line, in English timing order
+    assert [c["text"] for c in cues] == [
+        "Hello there.", "How are you today?", "Good to see you."]
+    assert (cues[0]["start"], cues[0]["end"]) == (1.0, 2.0)
+    # a Chinese block covering two English cues is reused on both
     assert cues[0]["translation"] == "你好，你今天怎么样？"
-    assert cues[1]["text"] == "Good to see you."
-    assert cues[1]["translation"] == "很高兴见到你。"
+    assert cues[1]["translation"] == "你好，你今天怎么样？"
+    assert cues[2]["translation"] == "很高兴见到你。"
 
 
 # --------------------------------------------------------------------------
