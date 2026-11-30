@@ -994,8 +994,14 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
                 set_stage(cid, "preparing", f"媒体时长校验失败: {norm_exc}", 0.02)
                 norm_dur = 0.0
             if norm_dur > 0:
+                # re-read before writing: the title may have been renamed in the
+                # UI while this run was setting up, and `meta` is the snapshot
+                # taken at the top of run_pipeline (writing it back would undo
+                # that rename)
                 meta["duration"] = norm_dur
-                write_json(cdir / "meta.json", meta)
+                fresh_meta = read_json(cdir / "meta.json", {}) or meta
+                fresh_meta["duration"] = norm_dur
+                write_json(cdir / "meta.json", fresh_meta)
                 set_stage(cid, "preparing",
                           f"媒体时长 {_fmt_dur(norm_dur)}，A/V 时长一致", 0.03)
 
@@ -1236,9 +1242,12 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
             # frontend uses; summing sentence durations double-counts overlaps
             if media_dur <= 0:
                 media_dur = sum((s.get("end", 0) - s.get("start", 0)) for s in segments)
+            # re-read meta instead of writing the snapshot loaded before the
+            # run: a rename issued while generating must survive the write
+            fresh_meta = read_json(cdir / "meta.json", {}) or meta
             if media_dur > 0:
-                meta["duration"] = media_dur
-            write_json(cdir / "meta.json", meta)
+                fresh_meta["duration"] = media_dur
+            write_json(cdir / "meta.json", fresh_meta)
             set_stage(cid, "ready", "课程生成完成", 1.0)
             # success is a terminal state: reclaim the regenerable intermediates
             # (audio/ + ocr_frames/, 300-400MB per course)
@@ -2020,6 +2029,24 @@ def material_reimport(mid: str, request: Request):
     return {"ok": True}
 
 
+def _linked_course_id(mid: str, hint: str = "") -> str:
+    """Resolve the course generated from a material.
+
+    ``material.course_id`` is the normal link, but older materials lost it
+    (or their course was created by a build that did not write it back), so
+    fall back to scanning course meta for ``material_id == mid``.
+    """
+    if hint and course_dir(hint).is_dir():
+        return hint
+    for cdir in COURSES_DIR.iterdir():
+        if not cdir.is_dir():
+            continue
+        meta = read_json(cdir / "meta.json", {}) or {}
+        if meta.get("material_id") == mid:
+            return cdir.name
+    return ""
+
+
 @app.post("/api/materials/{mid}/rename")
 async def material_rename(mid: str, request: Request):
     user = _user(request)
@@ -2031,15 +2058,21 @@ async def material_rename(mid: str, request: Request):
     body = await request.json()
     mat = read_json(mdir / "material.json", {}) or {}
     old_title = mat.get("title", "")
-    mat["title"] = (body.get("title") or "").strip() or old_title
+    title = (body.get("title") or "").strip()
+    if not title:
+        raise HTTPException(400, "名称不能为空")
+    mat["title"] = title
+    # keep the linked course title in sync; also repair a missing back-link so
+    # later renames do not have to scan
+    cid = _linked_course_id(mid, mat.get("course_id", ""))
+    if cid and not mat.get("course_id"):
+        mat["course_id"] = cid
     write_json(mdir / "material.json", mat)
-    # keep the linked course title in sync
-    cid = mat.get("course_id", "")
-    if cid and (COURSES_DIR / cid).exists():
-        cmeta = read_json(COURSES_DIR / cid / "meta.json", {}) or {}
-        cmeta["title"] = mat["title"]
-        write_json(COURSES_DIR / cid / "meta.json", cmeta)
-    log_event("material", f"重命名素材：「{old_title}」→「{mat['title']}」")
+    if cid:
+        cmeta = read_json(course_dir(cid) / "meta.json", {}) or {}
+        cmeta["title"] = title
+        write_json(course_dir(cid) / "meta.json", cmeta)
+    log_event("material", f"重命名素材：「{old_title}」→「{title}」")
     return {"ok": True}
 
 
@@ -2618,6 +2651,42 @@ def cancel(cid: str, request: Request):
             set_stage(cid, "cancelled", "任务已取消")
             log_event("action", "取消课程生成（磁盘标记）", course_id=cid)
     return {"ok": True}
+
+
+@app.post("/api/courses/{cid}/rename")
+async def course_rename(cid: str, request: Request):
+    """Rename a course. The title lives in courses/<cid>/meta.json; the linked
+    material is updated too so the library, course cards and the admin grant
+    table (which all read that title) stay on the same name."""
+    user = _user(request)
+    if not auth.can_view_course(user, cid):
+        raise HTTPException(403, "无权访问该课程")
+    if not _can_manage_course(user, cid):
+        raise HTTPException(403, "只有课程创建者或管理员可以执行此操作")
+    cdir = course_dir(cid)
+    if not cdir.exists():
+        raise HTTPException(404, "课程不存在")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    title = (body.get("title") or "").strip()
+    if not title:
+        raise HTTPException(400, "课程名称不能为空")
+    meta = read_json(cdir / "meta.json", {}) or {}
+    old_title = meta.get("title") or cid
+    meta["title"] = title
+    write_json(cdir / "meta.json", meta)
+    mid = meta.get("material_id") or ""
+    if mid:
+        mdir = material_dir(mid)
+        mat = read_json(mdir / "material.json", {}) or {}
+        if mat:
+            mat["title"] = title
+            mat["course_id"] = cid
+            write_json(mdir / "material.json", mat)
+    log_event("action", f"重命名课程：「{old_title}」→「{title}」", course_id=cid)
+    return {"ok": True, "title": title}
 
 
 @app.get("/api/courses/{cid}")

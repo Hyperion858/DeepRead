@@ -583,7 +583,8 @@ async function refreshCourses() {
         ${c.stage === "error" && canManage ? `<button class="primary" data-gen="${c.id}">重试</button>` : ""}
         ${c.material_id && canManage ? `<a class="cc-viewmat" href="#/library?hl=${esc(c.material_id)}" title="查看素材" onclick="event.stopPropagation()">📥 素材</a>` : ""}
         ${canManage
-          ? `<button class="cc-share" data-share="${c.id}" title="共享给别人">共享</button>
+          ? `<button class="cc-rename" data-crename="${c.id}" title="重命名">✎</button>
+             <button class="cc-share" data-share="${c.id}" title="共享给别人">共享</button>
              <button class="cc-del" data-del="${c.id}" title="删除">✕</button>`
           : `<span class="badge cc-readonly" style="position:absolute;top:10px;right:10px;background:var(--line);color:var(--ink-3)">只读${c.shared_by ? " · 来自 " + esc(c.shared_by) : ""}</span>`}
       </div>`;
@@ -591,8 +592,23 @@ async function refreshCourses() {
 
     grid.querySelectorAll(".course-card").forEach((card) => {
       card.onclick = (e) => {
-        if (e.target.closest("[data-gen],[data-del],[data-share]")) return;
+        if (e.target.closest("[data-gen],[data-del],[data-share],[data-crename]")) return;
         location.hash = `#/course/${card.dataset.id}`;
+      };
+    });
+    grid.querySelectorAll("[data-crename]").forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();  // the card itself opens the course
+        const cur = btn.closest(".course-card")?.querySelector(".cc-title")?.textContent || "";
+        const title = await inputDialog("重命名课程", "课程名称：", { value: cur });
+        if (!title || title === cur) return;
+        try {
+          await api(`/api/courses/${btn.dataset.crename}/rename`, {
+            method: "POST", body: JSON.stringify({ title }),
+          });
+          toast("已重命名");
+          refreshCourses();
+        } catch (err) { toast(err.message); }
       };
     });
     grid.querySelectorAll("[data-share]").forEach((btn) => {

@@ -155,6 +155,10 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
 .cc-detail { font-size: 12px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cc-del { position: absolute; top: 10px; right: 10px; border: none; background: none; color: var(--ink-3); font-size: 14px; padding: 2px 6px; }
 .cc-del:hover { color: var(--red); background: #fbe7e2; border-radius: 6px; }
+/* rename pencil sits left of the share button; absolute like the rest so the
+   card never reflows when a course is manageable */
+.cc-rename { position: absolute; top: 10px; right: 74px; border: none; background: none; color: var(--ink-3); font-size: 14px; padding: 2px 6px; }
+.cc-rename:hover { color: var(--accent); background: var(--accent-soft); border-radius: 6px; }
 /* share button sits left of the ✕; absolute so it never widens the card */
 .cc-share {
   position: absolute; top: 10px; right: 34px; border: 1px solid var(--line);
@@ -162,8 +166,8 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
   padding: 0 8px; border-radius: 6px; cursor: pointer; white-space: nowrap;
 }
 .cc-share:hover { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
-/* owner cards carry the share button, so the title needs room to its right */
-.cc-manage .cc-title { padding-right: 92px; }
+/* owner cards carry ✎ + 共享, so the title needs room to their right */
+.cc-manage .cc-title { padding-right: 120px; }
 /* read-only badge may carry "· 来自 xxx": keep it inside the card */
 .cc-readonly { max-width: 62%; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
 .empty-tip { text-align: center; color: var(--ink-3); padding: clamp(30px, 8vh, 64px) 0; }
@@ -982,8 +986,8 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
   .player-wrap { min-height: 32vh; }
   .cp-right { min-height: 58vh; }
 
-  /* course cards: share/delete stay pinned inside the card, title truncates */
-  .cc-manage .cc-title { padding-right: 96px; }
+  /* course cards: rename/share/delete stay pinned inside the card, title truncates */
+  .cc-manage .cc-title { padding-right: 120px; }
   .cc-share { font-size: 11px; padding: 0 6px; }
 
   /* stat tiles 2-up */
