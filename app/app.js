@@ -23,14 +23,17 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 }[c]));
 
+// Timeline precision: Tencent ASR returns milliseconds (StartMs/EndMs and
+// word OffsetStartMs/OffsetEndMs), so tenths are real data, not padding.
 function fmtTime(sec) {
   sec = Number(sec);
-  if (!isFinite(sec) || sec <= 0) sec = 0;
-  sec = Math.floor(sec);
-  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
-  const mm = String(m).padStart(2, "0"), ss = String(s).padStart(2, "0");
-  // corrupt/beyond-media timestamps used to render as "1444:50" — show an
-  // explicit hours segment instead of runaway minutes
+  if (!isFinite(sec) || sec < 0) sec = 0;
+  const total = Math.floor(sec * 10 + 1e-6) / 10;   // truncate to 0.1s, no rounding up
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = String(m).padStart(2, "0");
+  const ss = s.toFixed(1).padStart(4, "0");         // "04.3"
   return h ? `${h}:${mm}:${ss}` : `${m}:${ss}`;
 }
 
@@ -1112,20 +1115,26 @@ function drawCoursePage() {
   }
 
   /* ---- per-sentence calibration / text correction (shared by every tab) ---- */
-  function calibrateSentence(sid) {
+  async function calibrateSentence(sid) {
+    const cur = calibratedSentences().find((s) => s.id === sid);
     const raw = rawSentences.find((s) => s.id === sid);
-    if (!raw) { toast("找不到这句的原始数据"); return; }
+    if (!cur || !raw) { toast("找不到这句的原始数据"); return; }
+    const picked = await calibrationDialog(
+      `校准第 ${sid + 1} 句`, cur.start, cur.end,
+      player.duration || 0, player.currentTime || 0);
+    if (!picked) return;
     const cal = state.course.calibration;
-    const t = player.currentTime;
-    cal.overrides[String(sid)] = {
-      start: Math.max(0, t),
-      end: Math.max(0, t + (raw.end - raw.start)),
-    };
-    saveCalibration().catch((e) => toast("保存失败: " + e.message));
+    cal.overrides[String(sid)] = picked;
+    try {
+      await saveCalibration();
+    } catch (e) {
+      toast("保存失败: " + e.message);
+      return;
+    }
     const list = calibratedSentences();
     sentences.splice(0, sentences.length, ...list);
     panels[state.tab]();
-    toast(`第 ${sid + 1} 句已对齐到 ${fmtTime(t)} ✓`);
+    toast(`第 ${sid + 1} 句已校准为 ${fmtTime(picked.start)} → ${fmtTime(picked.end)} ✓`);
   }
 
   function saveSentenceText(sid, value) {
@@ -1145,7 +1154,7 @@ function drawCoursePage() {
     return `
       <div class="s-actions">
         <div class="s-tools">
-          <button class="s-cal" data-cal="${sid}" title="把这句对齐到当前播放位置">⏱ 校准此句</button>
+          <button class="s-cal" data-cal="${sid}" title="设置这句的开始和结束时间">⏱ 校准此句</button>
           <button class="s-edit" data-edit="${sid}" title="手动修正这句的文字">✎ 修正文字</button>
         </div>
         <div class="s-editbox" style="display:none">
@@ -1358,27 +1367,24 @@ function drawCoursePage() {
     const sh = (lesson.shadowing || []).filter((s) => sentences[s.sentenceId]);
     if (!sh.length) { panel.innerHTML = `<div class="panel-empty">本课程暂无跟读数据</div>`; return; }
     panel.innerHTML = `
-      <div style="margin-bottom:12px;color:var(--ink-2);font-size:13px">
-        🔁 A-B 循环 + 0.75x 慢速播放 → 暂停 → 影子跟读
-      </div>` + sh.map((s) => {
-        const sent = sentences[s.sentenceId];
-        return `
+    <div class="sh-hint" style="margin-bottom:12px;color:var(--ink-2);font-size:13px">
+      🔁 A-B 循环 + 0.75x 慢速播放 → 暂停 → 影子跟读
+    </div>` + sh.map((s) => {
+      const sent = sentences[s.sentenceId];
+      // same top-to-bottom order as 长难句: 时间线 → 文字 → 播放按钮 → 校准按钮
+      return `
       <div class="sh-row">
-        <div class="sh-main">
-          <div class="sh-text">
-            ${esc(sent.text)}
-            <div class="sh-tip">${esc(s.tip || "")}</div>
-          </div>
-          <div class="hs-time">⏱ ${fmtTime(sent.start)} → ${fmtTime(sent.end)}</div>
-          ${sentenceActionsHtml(s.sentenceId)}
-        </div>
-        <div class="sh-btns">
+        <div class="hs-time">⏱ ${fmtTime(sent.start)} → ${fmtTime(sent.end)}</div>
+        <div class="hs-orig">${esc(sent.text)}</div>
+        ${s.tip ? `<div class="sh-tip">${esc(s.tip)}</div>` : ""}
+        <div class="hs-jump sh-btns">
           <button class="jump-btn" data-play="${s.sentenceId}">▶ 原速</button>
           <button class="jump-btn" data-slow="${s.sentenceId}">🐢 慢速</button>
           <button class="jump-btn" data-ab="${s.sentenceId}">🔁 A-B循环</button>
         </div>
+        ${sentenceActionsHtml(s.sentenceId)}
       </div>`;
-      }).join("");
+    }).join("");
 
     panel.querySelectorAll("[data-play]").forEach((b) => {
       b.onclick = () => window.__playRange(sentences[+b.dataset.play].start, sentences[+b.dataset.play].end);
@@ -1513,6 +1519,69 @@ function inputDialog(title, label, opts) {
   });
 }
 
+/* Two-field time dialog for per-sentence calibration. Returns {start, end}
+   in seconds (0.1s steps), or null on cancel. */
+function calibrationDialog(title, start, end, max, now) {
+  return new Promise((resolve) => {
+    document.querySelectorAll(".cal-overlay").forEach((el) => el.remove());
+    const overlay = document.createElement("div");
+    overlay.className = "cal-overlay";
+    const f = (v) => Number(v || 0).toFixed(1);
+    overlay.innerHTML = `
+      <div class="cal-panel input-panel" style="width:min(420px,94%)">
+        <div class="cal-head"><b>${esc(title)}</b><button class="cal-close" aria-label="关闭">✕</button></div>
+        <div class="input-label" style="margin-top:12px;color:var(--muted,#666);font-size:13px">
+          输入这句的开始和结束时间（秒，精确到 0.1 秒）
+        </div>
+        <div class="cal-time-grid" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px">
+          <label>开始时间
+            <input class="input-field cal-start" type="number" min="0" step="0.1"
+                   value="${f(start)}" style="width:100%;margin-top:6px">
+          </label>
+          <label>结束时间
+            <input class="input-field cal-end" type="number" min="0" step="0.1"
+                   value="${f(end)}" style="width:100%;margin-top:6px">
+          </label>
+        </div>
+        ${now !== undefined ? `<div class="cal-now" style="margin-top:8px;font-size:12px;color:var(--ink-3)">
+          当前播放位置 ${fmtTime(now)}　<button type="button" class="cal-use-now">用当前位置作开始</button>
+        </div>` : ""}
+        <div class="form-actions" style="margin-top:16px">
+          <button class="primary cal-ok" style="flex:1">保存校准</button>
+          <button class="cal-close" style="flex-shrink:0">取消</button>
+        </div>
+      </div>`;
+    const a = overlay.querySelector(".cal-start");
+    const b = overlay.querySelector(".cal-end");
+    const done = (val) => { overlay.remove(); resolve(val); };
+    overlay.querySelector(".cal-ok").onclick = () => {
+      const s = Number(a.value), e = Number(b.value);
+      if (!isFinite(s) || !isFinite(e) || s < 0 || e <= s + 0.05) {
+        toast("结束时间必须大于开始时间，且都必须是非负数");
+        return;
+      }
+      if (max && e > Number(max) + 1) {
+        toast(`结束时间不能超过媒体时长 ${fmtTime(max)}`);
+        return;
+      }
+      done({ start: Math.round(s * 10) / 10, end: Math.round(e * 10) / 10 });
+    };
+    const useNow = overlay.querySelector(".cal-use-now");
+    if (useNow) useNow.onclick = () => { a.value = Number(now).toFixed(1); a.focus(); };
+    overlay.addEventListener("click", (e) => {
+      if (e.target === overlay || e.target.closest(".cal-close")) done(null);
+    });
+    overlay.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") { e.preventDefault(); done(null); }
+      else if (e.key === "Enter") { e.preventDefault(); overlay.querySelector(".cal-ok").click(); }
+    });
+    document.body.appendChild(overlay);
+    wireDialog(overlay, title);
+    a.focus();
+    a.select();
+  });
+}
+
 function choiceDialog(title, label, options, defaultValue) {
   /** Promise-based single-choice dialog on .cal-overlay. options:
    *  [{value, label}]. Resolves the chosen value, or null on cancel. */
@@ -1554,77 +1623,73 @@ function openShareDialog(cid, title) {
   const overlay = document.createElement("div");
   overlay.className = "cal-overlay";
   overlay.innerHTML = `
-    <div class="cal-panel share-panel" style="width:min(460px,94%)">
+    <div class="cal-panel share-panel" style="width:min(520px,94%)">
       <div class="cal-head"><b>共享课程</b><button class="cal-close" title="关闭">✕</button></div>
       <div class="share-sub" title="${esc(title)}">${esc(title)}</div>
-      <div class="share-hint">被共享的人可以学习这门课，但不能删除、重新生成或再次共享。</div>
-      <div class="share-add">
-        <input class="share-input" type="text" placeholder="输入对方的用户名" autocomplete="off">
-        <button class="primary share-add-btn">添加</button>
-      </div>
+      <div class="share-hint">被共享的人可以学习这门课，但不能删除、重新生成或再次共享。勾选用户即可共享 / 取消共享。</div>
       <div class="share-list"><div class="share-empty">加载中…</div></div>
     </div>`;
 
-  const input = overlay.querySelector(".share-input");
-  const addBtn = overlay.querySelector(".share-add-btn");
   const listEl = overlay.querySelector(".share-list");
+  let grantees = [], allUsers = [];
 
-  // repaint the grantee list in place — the dialog stays open after add/remove
-  const loadShares = async () => {
-    try {
-      const data = await api(`/api/courses/${encodeURIComponent(cid)}/shares`);
-      const rows = data.grantees || [];
-      listEl.innerHTML = rows.length ? rows.map((g) => `
-        <div class="share-row">
-          <span class="share-name">${g.display_name ? `${esc(g.display_name)}（${esc(g.username)}）` : esc(g.username)}</span>
-          ${g.disabled ? `<span class="share-dis">已禁用</span>` : ""}
-          <button class="share-remove" data-uid="${esc(g.user_id)}" title="移除">移除</button>
-        </div>`).join("") : `<div class="share-empty">还没有共享给任何人</div>`;
-      listEl.querySelectorAll(".share-remove").forEach((btn) => {
-        btn.onclick = async () => {
-          btn.disabled = true;
-          try {
-            await api(`/api/courses/${encodeURIComponent(cid)}/shares/${encodeURIComponent(btn.dataset.uid)}`,
+  const render = () => {
+    if (!allUsers.length) {
+      listEl.innerHTML = `<div class="share-empty">暂无可共享的用户</div>`;
+      return;
+    }
+    listEl.innerHTML = allUsers.map((u) => `
+      <label class="share-row share-user-row">
+        <input type="checkbox" data-uid="${esc(u.id)}" ${grantees.includes(u.id) ? "checked" : ""}>
+        <span class="share-name">${esc(u.username)}</span>
+        ${u.disabled ? `<span class="share-dis">已禁用</span>` : ""}
+      </label>`).join("");
+    listEl.querySelectorAll("input").forEach((cb) => {
+      cb.onchange = async () => {
+        cb.disabled = true;
+        const uid = cb.dataset.uid;
+        try {
+          if (cb.checked) {
+            await api(`/api/courses/${encodeURIComponent(cid)}/shares`, {
+              method: "POST", body: JSON.stringify({ user_id: uid }),
+            });
+            toast("已共享");
+          } else {
+            await api(`/api/courses/${encodeURIComponent(cid)}/shares/${encodeURIComponent(uid)}`,
                       { method: "DELETE" });
-            toast("已移除");
-          } catch (err) {
-            toast(err.message);
+            toast("已取消共享");
           }
-          loadShares();
-        };
-      });
+          grantees = (await api(`/api/courses/${encodeURIComponent(cid)}/shares`)).grantees.map((g) => g.user_id);
+        } catch (err) {
+          cb.checked = !cb.checked;   // revert on failure
+          toast(err.message);
+        } finally {
+          cb.disabled = false;
+        }
+      };
+    });
+  };
+
+  const load = async () => {
+    try {
+      const [g, u] = await Promise.all([
+        api(`/api/courses/${encodeURIComponent(cid)}/shares`),
+        api(`/api/users`),
+      ]);
+      grantees = (g.grantees || []).map((x) => x.user_id);
+      allUsers = u.users || [];
+      render();
     } catch (err) {
       listEl.innerHTML = `<div class="share-empty">加载失败：${esc(err.message)}</div>`;
     }
   };
 
-  const addShare = async () => {
-    addBtn.disabled = true;
-    try {
-      await api(`/api/courses/${encodeURIComponent(cid)}/shares`, {
-        method: "POST", body: JSON.stringify({ username: input.value.trim() }),
-      });
-      input.value = "";
-      toast("已共享");
-      loadShares();
-    } catch (err) {
-      toast(err.message);  // backend returns the Chinese reason (400/404)
-    } finally {
-      addBtn.disabled = false;
-      input.focus();
-    }
-  };
-
-  addBtn.onclick = addShare;
-  input.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); addShare(); } };
   overlay.addEventListener("click", (e) => {
     if (e.target === overlay || e.target.closest(".cal-close")) overlay.remove();
   });
-
   document.body.appendChild(overlay);
   wireDialog(overlay, "共享课程");
-  input.focus();
-  loadShares();
+  load();
 }
 
 /* ---------------- material video player dialog ---------------- */
@@ -3519,9 +3584,9 @@ async function renderAdmin() {
     const el = document.getElementById("adm-users");
     el.innerHTML = `<div class="adm-users-toolbar"><button class="primary" id="adm-add-user">＋ 新增用户</button></div>
       <div class="table-scroll"><table class="bk-table">
-      <tr><th>用户名</th><th>显示名</th><th>角色</th><th>状态</th><th>操作</th></tr>
+      <tr><th>用户名</th><th>角色</th><th>状态</th><th>操作</th></tr>
       ${users.map((u) => `<tr>
-        <td>${esc(u.username)}</td><td>${esc(u.display_name || "")}</td>
+        <td>${esc(u.username)}</td>
         <td>${u.role === "admin" ? "管理员" : "用户"}${u.builtin_admin ? "（内置）" : ""}</td>
         <td>${u.disabled ? "已禁用" : "正常"}</td>
         <td>
@@ -3586,7 +3651,7 @@ async function renderAdmin() {
       const box = row.querySelector(".grant-users");
       const render = (ids) => {
         box.innerHTML = users.filter((u) => u.role !== "admin").map((u) => `
-          <label class="grant-chip"><input type="checkbox" data-uid="${u.id}" ${ids.includes(u.id) ? "checked" : ""}> ${esc(u.display_name || u.username)}</label>`).join("") || `<span class="panel-empty">暂无普通用户</span>`;
+          <label class="grant-chip"><input type="checkbox" data-uid="${u.id}" ${ids.includes(u.id) ? "checked" : ""}> ${esc(u.username)}</label>`).join("") || `<span class="panel-empty">暂无普通用户</span>`;
         box.querySelectorAll("input").forEach((cb) => cb.onchange = async () => {
           if (cb.checked) await api(`/api/admin/courses/${cid}/grants`, { method: "POST", body: JSON.stringify({ user_id: cb.dataset.uid }) });
           else await api(`/api/admin/courses/${cid}/grants/${cb.dataset.uid}`, { method: "DELETE" });

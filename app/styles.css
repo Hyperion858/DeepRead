@@ -747,14 +747,11 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
   display: flex; align-items: center; gap: 8px; padding: 7px 10px;
   border: 1px solid var(--line); border-radius: 8px; margin-bottom: 6px; font-size: 13.5px;
 }
+.share-user-row { cursor: pointer; }
+.share-user-row:hover { border-color: var(--accent); background: var(--accent-soft); }
+.share-user-row input { width: 16px; height: 16px; flex-shrink: 0; accent-color: var(--accent); }
 .share-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .share-dis { font-size: 11.5px; color: var(--ink-3); flex-shrink: 0; }
-.share-remove {
-  flex-shrink: 0; border: 1px solid var(--line); background: var(--panel); color: var(--ink-3);
-  font-size: 12px; padding: 2px 10px; border-radius: 6px; cursor: pointer;
-}
-.share-remove:hover { color: var(--red); border-color: var(--red); }
-.share-remove:disabled, .share-add button:disabled { opacity: .5; cursor: not-allowed; }
 .share-empty { font-size: 13px; color: var(--ink-3); padding: 10px 2px; }
 
 /* failed / cancelled generation card */
@@ -797,17 +794,16 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
 .jump-btn:hover { background: var(--accent-hover); }
 .hs-snip { font-size: 11.5px; color: var(--ink-3); margin-left: 6px; }
 
-/* shadowing */
+/* shadowing: same top-to-bottom card as 长难句 —
+   time → text → playback buttons → calibration */
 .sh-row {
-  display: flex; gap: 8px; align-items: center; background: var(--panel);
-  border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; margin-bottom: 8px; flex-wrap: wrap;
+  display: flex; flex-direction: column; align-items: flex-start; gap: 4px; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; margin-bottom: 12px;
 }
-.sh-row .sh-main { flex: 1; min-width: 200px; }
-.sh-row .sh-text { font-size: clamp(14px, 0.3vw + 12.5px, 16px); }
+.sh-row .hs-orig { font-size: clamp(14px, 0.3vw + 12.5px, 16px); }
 .sh-row .sh-tip { font-size: 12px; color: var(--ink-2); }
-.sh-row .sh-btns { display: flex; gap: 6px; align-items: flex-start; }
-.sh-row button { padding: 4px 10px; font-size: 12.5px; }
-.sh-row .hs-time { margin-top: 8px; margin-bottom: 0; }
+.sh-row .sh-btns { display: flex; gap: 6px; align-items: flex-start; margin-top: 4px; }
+.sh-row .hs-time { margin: 0 0 2px; }
 
 /* tables */
 .bk-table { width: 100%; border-collapse: collapse; font-size: clamp(12.5px, 0.2vw + 12px, 14px); }
@@ -1344,7 +1340,7 @@ input:focus, select:focus, textarea:focus {
 #tab-panel[data-tab="read"] > .sent,
 .tab-panel[data-tab="read"] > .sent {
   max-width: var(--measure);
-  margin-inline: auto;
+  margin-inline: 0;   /* left-aligned: no auto centering of the reading column */
 }
 
 /* 4. English body text gets a reading face and a 16px floor (was 15px at

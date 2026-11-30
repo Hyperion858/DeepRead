@@ -265,6 +265,21 @@ def me(request: Request):
 
 # ---------------------------------------------------------------- API: admin
 
+@app.get("/api/users")
+def list_all_users(request: Request):
+    """All accounts for the course share picker (any logged-in user may read).
+
+    Only id/username/disabled — no hashes, no roles, no email. The owner uses
+    this to tick who to share a course with instead of typing usernames blind.
+    """
+    _user(request)
+    users = [{"id": u["id"], "username": u["username"],
+              "disabled": bool(u.get("disabled"))}
+             for u in db.list_users()]
+    users.sort(key=lambda u: u["username"])
+    return {"users": users}
+
+
 @app.get("/api/admin/users")
 def admin_list_users(request: Request):
     _admin(request)
@@ -2432,11 +2447,18 @@ async def add_course_share(cid: str, request: Request):
     except Exception:
         body = {}
     username = (body.get("username") or "").strip()
-    if not username:
-        raise HTTPException(400, "请输入用户名")
-    target = db.get_user_by_name(username)
+    target = None
+    if "user_id" in body:  # share dialog posts the selected user's id
+        target = db.get_user(str(body["user_id"]))
+        if not target:
+            raise HTTPException(404, "没有这个用户")
+    elif username:
+        target = db.get_user_by_name(username)
+    else:
+        raise HTTPException(400, "请选择要共享的用户")
     if not target:
         raise HTTPException(404, "没有这个用户")
+    username = target["username"]
     if target["id"] == user["id"]:
         raise HTTPException(400, "不能共享给自己")
     if target.get("disabled"):
