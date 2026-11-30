@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import time
@@ -132,8 +133,49 @@ def require_course(request: Request, course_id: str) -> dict[str, Any]:
     return user
 
 
+# Feature permissions a normal user can hold. Admin always has all of them;
+# each has a global default in `settings` and an optional per-user override.
+PERMISSIONS = {
+    "generate": "allow_user_generate",
+    "import": "allow_user_import",
+    "share": "allow_user_share",
+    "delete": "allow_user_delete",
+}
+PERMISSION_LABELS = {
+    "generate": "生成课程",
+    "import": "导入素材",
+    "share": "共享课程",
+    "delete": "删除课程与素材",
+}
+
+
+def permission_overrides(user: dict[str, Any]) -> dict[str, Any]:
+    raw = user.get("permissions")
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            value = json.loads(raw)
+            return value if isinstance(value, dict) else {}
+        except ValueError:
+            return {}
+    return {}
+
+
+def has_permission(user: dict[str, Any], perm: str) -> bool:
+    if is_admin(user):
+        return True
+    setting = PERMISSIONS.get(perm)
+    if setting is None:
+        return False
+    overrides = permission_overrides(user)
+    if perm in overrides and overrides[perm] is not None:
+        return bool(overrides[perm])
+    return db.get_setting(setting, "1") == "1"
+
+
 def can_generate(user: dict[str, Any]) -> bool:
-    return is_admin(user) or db.get_setting("allow_user_generate", "1") == "1"
+    return has_permission(user, "generate")
 
 
 def admin_username() -> str:

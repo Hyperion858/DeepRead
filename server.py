@@ -218,6 +218,15 @@ def _admin(request: Request) -> dict[str, Any]:
     return u
 
 
+def _require_permission(request: Request, perm: str) -> dict[str, Any]:
+    """Feature gate for normal users: per-user override > global default."""
+    u = _user(request)
+    if not auth.has_permission(u, perm):
+        label = auth.PERMISSION_LABELS.get(perm, perm)
+        raise HTTPException(403, f"没有「{label}」权限，请联系管理员")
+    return u
+
+
 def _owned_material_ids(user_id: str) -> set[str]:
     """Material ids uploaded by this user (one DB query per request)."""
     return set(db.owned_material_ids(user_id))
@@ -479,20 +488,89 @@ def admin_revoke_course(cid: str, uid: str, request: Request):
     return {"ok": True}
 
 
+def _permission_defaults() -> dict[str, bool]:
+    return {perm: db.get_setting(setting, "1") == "1"
+            for perm, setting in auth.PERMISSIONS.items()}
+
+
+def _clean_permission_overrides(raw: Any) -> dict[str, bool]:
+    """Keep only known keys with real true/false values (null clears)."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, bool] = {}
+    for key, value in raw.items():
+        if key in auth.PERMISSIONS and isinstance(value, bool):
+            out[key] = value
+    return out
+
+
 @app.get("/api/admin/settings")
 def admin_get_settings(request: Request):
     _admin(request)
-    return {"allow_user_generate": db.get_setting("allow_user_generate", "1") == "1"}
+    defaults = _permission_defaults()
+    return {**defaults, "allow_user_generate": defaults["generate"]}
 
 
 @app.put("/api/admin/settings")
 async def admin_put_settings(request: Request):
     _admin(request)
     body = await request.json()
-    if "allow_user_generate" in body:
-        db.set_setting("allow_user_generate", "1" if body["allow_user_generate"] else "0")
-    _audit(request, "action", f"更新设置：允许普通用户生成 = {db.get_setting('allow_user_generate', '1')}")
-    return {"ok": True}
+    for perm, setting in auth.PERMISSIONS.items():
+        if perm in body:
+            db.set_setting(setting, "1" if body[perm] else "0")
+        elif setting in body:   # legacy key, e.g. allow_user_generate
+            db.set_setting(setting, "1" if body[setting] else "0")
+    _audit(request, "action", "更新默认权限：" + ", ".join(
+        f"{auth.PERMISSION_LABELS[k]}={'允许' if v else '禁止'}"
+        for k, v in _permission_defaults().items()))
+    return {"ok": True, "defaults": _permission_defaults()}
+
+
+@app.get("/api/admin/permissions")
+def admin_get_permissions(request: Request):
+    _admin(request)
+    users = []
+    for u in db.list_users():
+        users.append({
+            "id": u["id"], "username": u["username"], "role": u["role"],
+            "disabled": bool(u.get("disabled")),
+            "permissions": auth.permission_overrides(u),
+        })
+    return {
+        "defaults": _permission_defaults(),
+        "labels": auth.PERMISSION_LABELS,
+        "users": users,
+    }
+
+
+@app.put("/api/admin/permissions")
+async def admin_put_permissions(request: Request):
+    admin = _admin(request)
+    body = await request.json()
+    defaults = body.get("defaults")
+    if isinstance(defaults, dict):
+        for perm, setting in auth.PERMISSIONS.items():
+            if perm in defaults:
+                db.set_setting(setting, "1" if defaults[perm] else "0")
+    users = body.get("users")
+    if isinstance(users, dict):
+        for uid, raw in users.items():
+            target = db.get_user(uid)
+            if not target:
+                continue
+            if target.get("role") == "admin" and uid != admin["id"]:
+                continue        # admin rights are role-based; no point storing
+            current = auth.permission_overrides(target)
+            for perm, value in (raw or {}).items():
+                if perm not in auth.PERMISSIONS:
+                    continue
+                if value is None:
+                    current.pop(perm, None)
+                elif isinstance(value, bool):
+                    current[perm] = value
+            db.set_user_permissions(uid, _clean_permission_overrides(current))
+    _audit(request, "action", "更新用户权限")
+    return {"ok": True, "defaults": _permission_defaults()}
 
 
 # ---------------------------------------------------------------- config
@@ -2082,7 +2160,7 @@ def list_materials(request: Request):
 
 @app.post("/api/materials/upload")
 async def material_upload(request: Request, file: UploadFile = File(...)):
-    user = _user(request)
+    user = _require_permission(request, "import")
     ext = Path(file.filename or "").suffix.lower()
     if ext not in ALLOWED_EXT:
         raise HTTPException(400, f"不支持的文件类型: {ext}")
@@ -2126,7 +2204,7 @@ def _valid_source_url(url: str) -> bool:
 @app.post("/api/materials/import")
 async def material_import(request: Request):
     """Import a material from a share URL (douyin etc.): download only."""
-    user = _user(request)
+    user = _require_permission(request, "import")
     body = await request.json()
     url = (body.get("url") or "").strip()
     if not url:
@@ -2200,7 +2278,7 @@ def _download_material(mid: str, url: str) -> None:
 @app.post("/api/materials/{mid}/reimport")
 def material_reimport(mid: str, request: Request):
     """Retry a failed link import using the material's stored source_url."""
-    user = _user(request)
+    user = _require_permission(request, "import")
     if not auth.can_view_material(user, mid):
         raise HTTPException(403, "无权访问该素材")
     mdir = material_dir(mid)
@@ -2239,7 +2317,7 @@ def material_subtitles(mid: str, request: Request):
     Lets the user add cookies after importing a video and then pull its
     subtitles without re-downloading (or losing) the media.
     """
-    user = _user(request)
+    user = _require_permission(request, "import")
     if not auth.can_view_material(user, mid):
         raise HTTPException(403, "无权访问该素材")
     mdir = material_dir(mid)
@@ -2308,6 +2386,8 @@ def material_delete(mid: str, request: Request):
     user = _user(request)
     if not auth.can_view_material(user, mid):
         raise HTTPException(403, "无权访问该素材")
+    if not auth.has_permission(user, "delete"):
+        raise HTTPException(403, "没有「删除课程与素材」权限，请联系管理员")
     mdir = material_dir(mid)
     mat = read_json(mdir / "material.json", {}) or {}
     course_id = mat.get("course_id", "")
@@ -2819,6 +2899,8 @@ def get_course_shares(cid: str, request: Request):
 @app.post("/api/courses/{cid}/shares")
 async def add_course_share(cid: str, request: Request):
     user = _share_guard(request, cid)
+    if not auth.has_permission(user, "share"):
+        raise HTTPException(403, "没有「共享课程」权限，请联系管理员")
     try:
         body = await request.json()
     except Exception:
@@ -3113,6 +3195,8 @@ def delete_course(cid: str, request: Request):
         raise HTTPException(403, "无权访问该课程")
     if not _can_manage_course(user, cid):
         raise HTTPException(403, "只有课程创建者或管理员可以执行此操作")
+    if not auth.has_permission(user, "delete"):
+        raise HTTPException(403, "没有「删除课程与素材」权限，请联系管理员")
     cdir = course_dir(cid)
     if not cdir.exists():
         raise HTTPException(404, "课程不存在")

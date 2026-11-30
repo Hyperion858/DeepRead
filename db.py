@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL,
     role          TEXT NOT NULL DEFAULT 'user',
     disabled      INTEGER NOT NULL DEFAULT 0,
+    permissions   TEXT NOT NULL DEFAULT '{}',
     created_at    TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sessions (
@@ -50,7 +51,10 @@ CREATE TABLE IF NOT EXISTS settings (
 """
 
 DEFAULT_SETTINGS = {
-    "allow_user_generate": "1",   # admin switch: let non-admin users generate
+    "allow_user_generate": "1",   # admin switches: default for non-admin users
+    "allow_user_import": "1",
+    "allow_user_share": "1",
+    "allow_user_delete": "1",
 }
 
 
@@ -58,6 +62,10 @@ def init_db() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with connect() as conn:
         conn.executescript(SCHEMA)
+        # migration: databases created before per-user permissions existed
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+        if "permissions" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN permissions TEXT NOT NULL DEFAULT '{}'")
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (key, value))
         conn.commit()
@@ -111,9 +119,15 @@ def get_user_by_name(username: str) -> dict[str, Any] | None:
 
 
 def list_users() -> list[dict[str, Any]]:
-    rows = connect().execute("SELECT id, username, role, disabled, created_at "
+    rows = connect().execute("SELECT id, username, role, disabled, permissions, created_at "
                              "FROM users ORDER BY created_at").fetchall()
     return [dict(r) for r in rows]
+
+
+def set_user_permissions(uid: str, permissions: dict[str, Any]) -> None:
+    with transaction() as conn:
+        conn.execute("UPDATE users SET permissions = ? WHERE id = ?",
+                     (json.dumps(permissions, ensure_ascii=False), uid))
 
 
 def count_users() -> int:

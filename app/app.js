@@ -95,31 +95,44 @@ async function api(path, opts = {}) {
 }
 
 /* ---------------- layout shell ---------------- */
-const NAV = [
-  { hash: "#/",           key: "home",      icon: "🏠", label: "首页",       adminOnly: false },
-  { hash: "#/library",    key: "library",   icon: "📥", label: "素材库",     adminOnly: false },
-  { hash: "#/courses",    key: "courses",   icon: "📚", label: "课程库",     adminOnly: false },
-  { hash: "#/settings",   key: "settings",  icon: "🧠", label: "模型配置",   adminOnly: true },
-  { hash: "#/transcribe", key: "transcribe", icon: "🎙", label: "转写设置",  adminOnly: true },
-  { hash: "#/import",     key: "import",    icon: "🔑", label: "导入设置",   adminOnly: true },
-  { hash: "#/backup",     key: "backup",    icon: "💾", label: "备份恢复",   adminOnly: true },
-  { hash: "#/logs",       key: "logs",      icon: "📋", label: "日志",       adminOnly: true },
-  { hash: "#/admin",      key: "admin",     icon: "👥", label: "用户管理",   adminOnly: true },
+const NAV_GROUPS = [
+  { title: "课程学习", items: [
+    { hash: "#/",        key: "home",    icon: "🏠", label: "首页" },
+    { hash: "#/library", key: "library", icon: "📥", label: "素材库" },
+    { hash: "#/courses", key: "courses", icon: "📚", label: "课程库" },
+  ] },
+  { title: "系统设置", adminOnly: true, items: [
+    { hash: "#/settings",   key: "settings",   icon: "🧠", label: "模型配置" },
+    { hash: "#/transcribe", key: "transcribe", icon: "🎙", label: "转写设置" },
+    { hash: "#/import",     key: "import",     icon: "🔑", label: "导入设置" },
+  ] },
+  { title: "用户与权限", adminOnly: true, items: [
+    { hash: "#/admin",       key: "admin",       icon: "👥", label: "用户管理" },
+    { hash: "#/permissions", key: "permissions", icon: "🛡", label: "权限管理" },
+  ] },
+  { title: "运维工具", adminOnly: true, items: [
+    { hash: "#/logs",   key: "logs",   icon: "📋", label: "日志" },
+    { hash: "#/backup", key: "backup", icon: "💾", label: "备份恢复" },
+  ] },
 ];
 
 function shell(activeKey, contentHtml) {
-  const navItems = NAV.filter((n) => !n.adminOnly || isAdmin());
+  const groups = NAV_GROUPS
+    .filter((g) => !g.adminOnly || isAdmin())
+    .map((g) => `
+      <div class="nav-group">
+        <div class="nav-group-title">${g.title}</div>
+        ${g.items.map((n) => `
+        <a href="${n.hash}" class="nav-item ${n.key === activeKey ? "active" : ""}">
+          <span class="nav-icon">${n.icon}</span><span>${n.label}</span>
+        </a>`).join("")}
+      </div>`).join("");
   const u = state.user || {};
   return `
   <div class="frame">
     <aside class="sidebar">
       <div class="logo"><b><span>Deep</span>Read</b><div class="logo-sub">英语精读工坊</div></div>
-      <nav>
-        ${navItems.map((n) => `
-        <a href="${n.hash}" class="nav-item ${n.key === activeKey ? "active" : ""}">
-          <span class="nav-icon">${n.icon}</span><span>${n.label}</span>
-        </a>`).join("")}
-      </nav>
+      <nav>${groups}</nav>
       <div class="user-box">
         <div class="user-name">${esc(u.username || "")}</div>
         <div class="user-role">${u.role === "admin" ? "管理员" : "用户"}</div>
@@ -277,6 +290,7 @@ function route() {
   if (hash.startsWith("#/transcribe")) return isAdmin() ? renderTranscribeSettings() : renderHome();
   if (hash.startsWith("#/import")) return isAdmin() ? renderImportSettings() : renderHome();
   if (hash.startsWith("#/admin")) return isAdmin() ? renderAdmin() : renderHome();
+  if (hash.startsWith("#/permissions")) return isAdmin() ? renderPermissions() : renderHome();
   return renderHome();
 }
 
@@ -4266,16 +4280,8 @@ async function renderAdmin() {
     <div class="page">
       <h1>用户管理</h1>
       <div class="cfg-card" style="margin-bottom:16px">
-        <div class="cfg-card-head"><span class="cfg-card-title">⚙ 生成权限</span></div>
-        <div class="adm-setting-row">
-          <span class="adm-setting-label">允许普通用户生成课程</span>
-          <label class="switch"><input type="checkbox" id="adm-allow-gen"><span></span></label>
-          <button class="primary" id="adm-save-setting">保存设置</button>
-          <small>关闭后仅管理员可生成，避免消耗共享 API 额度</small>
-        </div>
-      </div>
-      <div class="cfg-card" style="margin-bottom:16px">
-        <div class="cfg-card-head"><span class="cfg-card-title">👥 用户列表</span></div>
+        <div class="cfg-card-head"><span class="cfg-card-title">👥 用户列表</span>
+          <a class="badge ready" style="text-decoration:none" href="#/permissions">权限管理 →</a></div>
         <div id="adm-users"><div class="panel-empty">加载中…</div></div>
       </div>
       <div class="cfg-card">
@@ -4284,10 +4290,6 @@ async function renderAdmin() {
       </div>
     </div>`);
 
-  async function loadSettings() {
-    const s = await api("/api/admin/settings");
-    document.getElementById("adm-allow-gen").checked = s.allow_user_generate;
-  }
   async function loadUsers() {
     const users = await api("/api/admin/users");
     const el = document.getElementById("adm-users");
@@ -4370,15 +4372,114 @@ async function renderAdmin() {
       render(g.grantees);
     }
   }
-  document.getElementById("adm-save-setting").onclick = async () => {
-    await api("/api/admin/settings", { method: "PUT", body: JSON.stringify({
-      allow_user_generate: document.getElementById("adm-allow-gen").checked,
-    }) });
-    toast("设置已保存");
-  };
   try {
-    await Promise.all([loadSettings(), loadUsers(), loadGrants()]);
+    await Promise.all([loadUsers(), loadGrants()]);
   } catch (err) { toast(err.message); }
+}
+
+/* ================= Admin: permissions ================= */
+const PERMISSION_META = [
+  { key: "generate", label: "生成课程", desc: "调用 ASR / OCR / 翻译模型生成新课程" },
+  { key: "import", label: "导入素材", desc: "上传文件或从链接导入、下载字幕" },
+  { key: "share", label: "共享课程", desc: "把自己可管理的课程共享给其他用户" },
+  { key: "delete", label: "删除课程与素材", desc: "删除生成的课程或已导入的素材" },
+];
+
+async function renderPermissions() {
+  document.title = "权限管理 · DeepRead";
+  $app.innerHTML = shell("permissions", `
+    <div class="page">
+      <h1>权限管理</h1>
+      <div class="cfg-card" style="margin-bottom:16px">
+        <div class="cfg-card-head"><span class="cfg-card-title">⚙ 默认权限</span></div>
+        <div class="perm-defaults" id="perm-defaults"><div class="panel-empty">加载中…</div></div>
+        <div class="mp-hint">默认权限作用于所有普通用户；可在下方按用户单独放行或禁止。管理员始终拥有全部权限。</div>
+      </div>
+      <div class="cfg-card">
+        <div class="cfg-card-head"><span class="cfg-card-title">👥 用户权限</span></div>
+        <div class="table-scroll"><table class="bk-table perm-table" id="perm-users">
+          <tr><th>用户名</th><th>角色</th>${PERMISSION_META.map((p) => `<th>${p.label}</th>`).join("")}</tr>
+        </table></div>
+      </div>
+    </div>`);
+
+  let data = null;
+  const users = () => data?.users || [];
+
+  function renderDefaults() {
+    const box = document.getElementById("perm-defaults");
+    box.innerHTML = PERMISSION_META.map((p) => `
+      <div class="adm-setting-row perm-default-row">
+        <span class="adm-setting-label">${p.label}</span>
+        <label class="switch"><input type="checkbox" data-perm-default="${p.key}"
+          ${data.defaults[p.key] ? "checked" : ""}><span></span></label>
+        <small>${p.desc}</small>
+      </div>`).join("");
+    box.querySelectorAll("[data-perm-default]").forEach((cb) => {
+      cb.onchange = async () => {
+        cb.disabled = true;
+        try {
+          await api("/api/admin/permissions", { method: "PUT", body: JSON.stringify({
+            defaults: { [cb.dataset.permDefault]: cb.checked },
+          }) });
+          data.defaults[cb.dataset.permDefault] = cb.checked;
+          toast("默认权限已保存");
+        } catch (err) { cb.checked = !cb.checked; toast(err.message); }
+        cb.disabled = false;
+      };
+    });
+  }
+
+  function renderUsers() {
+    const table = document.getElementById("perm-users");
+    table.innerHTML = `<tr><th>用户名</th><th>角色</th>${PERMISSION_META.map((p) => `<th>${p.label}</th>`).join("")}</tr>`
+      + users().map((u) => {
+        const admin = u.role === "admin";
+        return `<tr>
+          <td>${esc(u.username)}${u.disabled ? ' <span class="flag-uncertain">已禁用</span>' : ""}</td>
+          <td>${admin ? "管理员" : "用户"}</td>
+          ${PERMISSION_META.map((p) => {
+            if (admin) return `<td class="perm-cell"><span class="perm-fixed">允许</span></td>`;
+            const v = u.permissions?.[p.key];
+            const val = v === true ? "1" : v === false ? "0" : "";
+            return `<td class="perm-cell"><select class="perm-select" data-uid="${esc(u.id)}" data-perm="${p.key}" data-prev="${val}">
+              <option value=""${val === "" ? " selected" : ""}>跟随默认</option>
+              <option value="1"${val === "1" ? " selected" : ""}>允许</option>
+              <option value="0"${val === "0" ? " selected" : ""}>禁止</option>
+            </select></td>`;
+          }).join("")}
+        </tr>`;
+      }).join("");
+    table.querySelectorAll(".perm-select").forEach((sel) => {
+      sel.onchange = async () => {
+        const oldVal = sel.dataset.prev ?? "";
+        const val = sel.value === "" ? null : sel.value === "1";
+        sel.disabled = true;
+        try {
+          await api("/api/admin/permissions", { method: "PUT", body: JSON.stringify({
+            users: { [sel.dataset.uid]: { [sel.dataset.perm]: val } },
+          }) });
+          const u = users().find((x) => x.id === sel.dataset.uid);
+          if (u) {
+            u.permissions = { ...(u.permissions || {}) };
+            if (val === null) delete u.permissions[sel.dataset.perm];
+            else u.permissions[sel.dataset.perm] = val;
+          }
+          sel.dataset.prev = sel.value;
+          toast("权限已保存");
+        } catch (err) { sel.value = oldVal; toast(err.message); }
+        sel.disabled = false;
+      };
+    });
+  }
+
+  try {
+    data = await api("/api/admin/permissions");
+    renderDefaults();
+    renderUsers();
+  } catch (err) {
+    document.getElementById("perm-defaults").innerHTML = `<div class="panel-empty">${esc(err.message)}</div>`;
+  }
 }
 
 boot();
