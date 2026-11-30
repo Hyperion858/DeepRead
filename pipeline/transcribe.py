@@ -1062,9 +1062,8 @@ def _provider(cfg: dict[str, Any]) -> dict[str, Any]:
     prov = next((p for p in providers if p.get("id") == pid), None)
     if prov is None and providers:
         prov = providers[0]
-    # load_config() migrates a legacy flat config into `providers` on read and
-    # drops the flat keys, so a missing provider here really means "nothing is
-    # configured" — there is no second place to look.
+    # The config file is read in the current schema only; there is no legacy
+    # flat-config path to fall back to.
     prov = prov or {}
     base = prov.get("base_url", "").rstrip("/")
     key = prov.get("api_key", "")

@@ -539,6 +539,10 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
 
 /* logs page */
 .log-filter-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+.log-scope { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+.log-scope button { border: 1px solid var(--line); background: var(--bg); padding: 7px 16px; border-radius: 8px; font-size: 13px; color: var(--ink-2); }
+.log-scope button.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-ink); font-weight: 600; }
+.log-scope .cal-hint { margin-left: 4px; }
 .log-tabs { display: flex; gap: 2px; background: var(--bg); border-radius: 8px; padding: 3px; }
 .log-tabs button { border: none; background: none; padding: 6px 14px; border-radius: 6px; font-size: 13px; color: var(--ink-2); }
 .log-tabs button.active { background: var(--accent); color: #fffdf8; }
@@ -552,6 +556,8 @@ textarea { font: inherit; padding: 8px 11px; border: 1px solid var(--line); bord
 .log-lv { font-size: 10px; font-weight: 700; border-radius: 4px; padding: 1px 6px; }
 .log-lv.err { background: #fbe7e2; color: #991b1b; }
 .log-lv.warn { background: #fbf0d6; color: #92400e; }
+.log-lv.dbg { background: #eef2f7; color: #475569; }
+.log-user { font-size: 11px; color: var(--ink-2); background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 1px 7px; white-space: nowrap; }
 .log-msg { flex: 1; min-width: 200px; }
 .log-detail { flex-basis: 100%; font-size: 12px; color: var(--ink-2); font-family: ui-monospace, monospace; word-break: break-all; padding-left: 12px; }
 /* per-minute folded groups in the course-log dialog (T36) */

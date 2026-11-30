@@ -9,6 +9,8 @@ const state = {
   tab: "read",
   abLoop: null,
   pollTimer: null,
+  runlogES: null,   // per-course run-log EventSource
+  logES: null,      // global log-page EventSource
   user: null,  // logged-in user {id, username, role}
 };
 
@@ -261,6 +263,8 @@ function route() {
   if (!state.user) return renderLogin();
   clearInterval(state.pollTimer);
   clearInterval(state.runlogTimer);   // per-course runlog poll (generate page)
+  if (state.runlogES) { state.runlogES.close(); state.runlogES = null; }
+  if (state.logES) { state.logES.close(); state.logES = null; }
   const hash = location.hash || "#/";
   const m = hash.match(/^#\/course\/([\w-]+)/);
   if (m) return renderCourse(m[1]);
@@ -805,8 +809,8 @@ function drawCoursePage() {
           <div class="run-log-head">
             <span>运行日志</span>
             <div class="gen-log-tools">
-              <span class="gen-log-hint">每 2.5s 增量刷新</span>
-              <button id="gen-log-clear" title="清空日志">清空</button>
+              <span class="gen-log-hint">实时推送（SSE）</span>
+              <button id="gen-log-clear" title="仅清空本页显示，不影响服务端日志">清屏</button>
             </div>
           </div>
           <div class="run-log-body" id="gen-log">
@@ -835,9 +839,9 @@ function drawCoursePage() {
         if (pctEl) pctEl.textContent = Math.round((st.status.progress || 0) * 100) + "%";
         if (stEl) stEl.innerHTML = `<b>${stageNames[st.status.stage] || st.status.stage}</b> — ${esc(st.status.detail || "")} <b class="gen-pct">${Math.round((st.status.progress || 0) * 100)}%</b>`;
       }, 3000);
-      // ---- run log: incremental poll (after=<seq>), auto-stick to bottom ----
-      // Rendered with the shared .run-log-* classes so it looks exactly like
-      // the run log on the model-config page.
+      // ---- run log: SSE live tail, auto-stick to bottom ----
+      // The server streams the active run; EventSource reconnects by itself.
+      // Fallback to polling only when the browser has no EventSource.
       const logEl = document.getElementById("gen-log");
       let lastSeq = 0;
       // backend levels are info / warn / error -> .run-log-row.ok|fail|warn
@@ -846,39 +850,63 @@ function drawCoursePage() {
         if (level === "warn") return " warn";
         return "";
       };
+      const appendRunlogEntries = (entries) => {
+        if (!entries.length) return;
+        const stick = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
+        const empty = logEl.querySelector(".run-log-empty");
+        if (empty) empty.remove();
+        for (const e of entries) {
+          const div = document.createElement("div");
+          div.className = `run-log-row${levelClass(e.level)}`;
+          const t = (e.ts || "").slice(11, 19);
+          const pct = e.progress != null ? ` (${Math.round(e.progress * 100)}%)` : "";
+          div.textContent = `[${t}] ${e.message || ""}${pct}`;
+          logEl.appendChild(div);
+        }
+        while (logEl.children.length > 1000) logEl.removeChild(logEl.firstChild);
+        if (stick) logEl.scrollTop = logEl.scrollHeight;
+      };
       const pollRunlog = async () => {
         if (!logEl.isConnected) { clearInterval(state.runlogTimer); return; }
         try {
           const data = await api(`/api/courses/${meta.id}/runlog?after=${lastSeq}`);
-          const entries = data.entries || [];
-          if (!entries.length) return;
-          const stick = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
-          const empty = logEl.querySelector(".run-log-empty");
-          if (empty) empty.remove();
-          for (const e of entries) {
-            const div = document.createElement("div");
-            div.className = `run-log-row${levelClass(e.level)}`;
-            const t = (e.ts || "").slice(11, 19);
-            const pct = e.progress != null ? ` (${Math.round(e.progress * 100)}%)` : "";
-            div.textContent = `[${t}] ${e.message || ""}${pct}`;
-            logEl.appendChild(div);
-          }
-          while (logEl.children.length > 1000) logEl.removeChild(logEl.firstChild);
+          appendRunlogEntries(data.entries || []);
           lastSeq = data.last_seq || lastSeq;
-          if (stick) logEl.scrollTop = logEl.scrollHeight;
         } catch (err) { /* transient — next tick retries */ }
       };
+      const connectRunlog = () => {
+        if (!window.EventSource) {
+          clearInterval(state.runlogTimer);
+          state.runlogTimer = setInterval(pollRunlog, 2500);
+          pollRunlog();
+          return;
+        }
+        if (state.runlogES) state.runlogES.close();
+        const es = new EventSource(
+          `/api/courses/${encodeURIComponent(meta.id)}/runlog/stream?after=${lastSeq}`);
+        state.runlogES = es;
+        es.addEventListener("log", (ev) => {
+          let data;
+          try { data = JSON.parse(ev.data); } catch { return; }
+          appendRunlogEntries(data.entries || []);
+          lastSeq = data.last_seq || lastSeq;
+        });
+        es.addEventListener("done", () => {
+          es.close();
+          if (state.runlogES === es) state.runlogES = null;
+        });
+      };
       // Clear only the rendered DOM — lastSeq is deliberately left untouched so
-      // the next poll keeps appending new lines instead of replaying history.
+      // the next SSE frame keeps appending new lines instead of replaying history.
       const genLogClearBtn = document.getElementById("gen-log-clear");
       if (genLogClearBtn) {
         genLogClearBtn.onclick = () => {
-          logEl.innerHTML = `<div class="run-log-empty">日志已清空</div>`;
+          logEl.innerHTML = `<div class="run-log-empty">屏幕已清空（服务端日志仍在）</div>`;
         };
       }
       clearInterval(state.runlogTimer);
-      state.runlogTimer = setInterval(pollRunlog, 2500);
-      pollRunlog();
+      connectRunlog();
+
     }
     return;
   }
@@ -3441,19 +3469,25 @@ function renderLogs() {
 
       <div class="cfg-card">
         <div class="cfg-card-head"><span class="cfg-card-title">📋 查询</span>
-          <a href="/api/logs/runtime/download" download style="font-size:12.5px">下载运行日志</a>
+          <span style="display:flex;gap:12px;align-items:center">
+            <a id="log-download-cat" href="/api/logs/export?category=audit" style="font-size:12.5px">导出当前视图</a>
+            <a href="/api/logs/export?category=all" style="font-size:12.5px">导出全部 ZIP</a>
+            <button id="log-clear" style="font-size:12.5px">清空日志</button>
+          </span>
+        </div>
+        <div class="log-scope">
+          <button data-scope="audit" class="active">审计日志</button>
+          <button data-scope="run">运行日志</button>
+          <span class="cal-hint" id="log-scope-hint">谁在什么时候对什么做了什么</span>
         </div>
         <div class="log-filter-row">
-          <div class="log-tabs">
-            <button data-cat="all" class="active">全部</button>
-            <button data-cat="pipeline">课程生成</button>
-            <button data-cat="material">素材</button>
-            <button data-cat="action">用户操作</button>
-            <button data-cat="runtime">运行日志</button>
-          </div>
-          <input id="log-kw" type="text" placeholder="关键字搜索（消息/详情/课程ID）" style="flex:1;min-width:180px">
+          <div class="log-tabs" id="log-tabs"></div>
+          <input id="log-kw" type="text" placeholder="关键字（消息/详情/课程ID）" style="flex:1;min-width:160px">
+          <input id="log-user" type="text" placeholder="用户" style="width:110px;flex-shrink:0">
+          <input id="log-course" type="text" placeholder="课程ID" style="width:150px;flex-shrink:0">
           <select id="log-level" style="width:110px;flex-shrink:0">
             <option value="">全部级别</option>
+            <option value="debug">debug</option>
             <option value="info">info</option>
             <option value="warn">warn</option>
             <option value="error">error</option>
@@ -3461,68 +3495,225 @@ function renderLogs() {
           <button id="log-refresh" style="flex-shrink:0">查询</button>
         </div>
         <div id="log-list" class="log-list"><div class="spinner"></div></div>
-        <div class="cal-hint" style="margin-top:8px">自动刷新：生成过程中每 5 秒更新；手动点「查询」立即刷新</div>
+        <div style="display:flex;gap:12px;align-items:center;margin-top:8px">
+          <button id="log-more" hidden>加载更多</button>
+          <span class="cal-hint" id="log-live-hint">实时推送已连接（SSE）</span>
+        </div>
       </div>
     </div>`);
 
-  let curCat = "all";
-  let autoTimer = null;
+  const SCOPES = {
+    audit: {
+      hint: "谁、在什么时候、对哪个用户/素材做了什么",
+      tabs: [
+        { cat: "audit", label: "全部" },
+        { cat: "action", label: "用户操作" },
+        { cat: "material", label: "素材" },
+      ],
+    },
+    run: {
+      hint: "课程生成过程、通道结果、运行错误与慢请求",
+      tabs: [
+        { cat: "run", label: "全部" },
+        { cat: "pipeline", label: "课程生成" },
+        { cat: "runtime", label: "运行 / 错误" },
+      ],
+    },
+  };
+  let curScope = "audit";
+  let curCat = "audit";
+  let cursor = null;
+  const seen = new Set();
+  const byId = new Map();
 
-  async function refresh() {
-    const kw = document.getElementById("log-kw").value.trim();
-    const level = document.getElementById("log-level").value;
+  const catTag = (c) => ({ runtime: "运行", pipeline: "生成", action: "操作", material: "素材", runlog: "课程日志" }[c] || c);
+  const levelTag = (lv) => lv === "error" ? `<span class="log-lv err">ERROR</span>`
+    : lv === "warn" ? `<span class="log-lv warn">WARN</span>`
+    : lv === "debug" ? `<span class="log-lv dbg">DEBUG</span>` : "";
+
+  function rowHtml(e) {
+    const preview = e.detail == null ? "" : detailText(e.detail);
+    const shown = preview.length > 140 ? preview.slice(0, 140) + "…" : preview;
+    return `
+      <div class="log-row ${e.level === "error" ? "log-err" : e.level === "warn" ? "log-warn" : ""}">
+        <span class="log-ts">${esc((e.ts || "").replace("T", " ").slice(0, 19))}</span>
+        <span class="log-cat">${catTag(e.category)}</span>
+        ${levelTag(e.level)}
+        ${(e.username || e.user_id) ? `<span class="log-user">${esc(e.username || e.user_id)}</span>` : ""}
+        <span class="log-msg">${esc(e.message)}</span>
+        ${e.course_id ? `<button class="log-cid" data-cid="${esc(e.course_id)}">课程日志</button>` : ""}
+        <button class="log-more" data-id="${esc(e.id || "")}">详情</button>
+        ${shown ? `<div class="log-detail">${esc(shown)}</div>` : ""}
+      </div>`;
+  }
+
+  function wireRows(container, items) {
+    items.forEach((e) => {
+      if (e.id) { seen.add(e.id); byId.set(e.id, e); }
+    });
+    container.querySelectorAll(".log-more").forEach((btn) => {
+      btn.onclick = () => {
+        const e = byId.get(btn.dataset.id);
+        if (e) showLogDetail(e);
+      };
+    });
+    container.querySelectorAll(".log-cid").forEach((btn) => {
+      btn.onclick = () => showCourseLogs(btn.dataset.cid);
+    });
+  }
+
+  function filters() {
+    return {
+      category: curCat,
+      keyword: document.getElementById("log-kw").value.trim(),
+      level: document.getElementById("log-level").value,
+      user_id: document.getElementById("log-user").value.trim(),
+      course_id: document.getElementById("log-course").value.trim(),
+    };
+  }
+
+  function queryString(f, cursorObj) {
+    const p = new URLSearchParams();
+    Object.entries(f).forEach(([k, v]) => { if (v) p.set(k, v); });
+    p.set("limit", "200");
+    if (cursorObj) {
+      if (cursorObj.before_ts) p.set("before_ts", cursorObj.before_ts);
+      if (cursorObj.before_id) p.set("before_id", cursorObj.before_id);
+    }
+    return p.toString();
+  }
+
+  function prependEntries(entries) {
     const listEl = document.getElementById("log-list");
+    const fresh = entries.filter((e) => e.id && !seen.has(e.id));
+    if (!fresh.length) return;
+    if (listEl.querySelector(".panel-empty")) listEl.innerHTML = "";
+    const html = fresh.slice().reverse().map(rowHtml).join("");
+    listEl.insertAdjacentHTML("afterbegin", html);
+    wireRows(listEl, fresh);
+    while (listEl.children.length > 800) listEl.removeChild(listEl.lastChild);
+  }
+
+  async function refresh(reset = true) {
+    const f = filters();
+    const listEl = document.getElementById("log-list");
+    if (reset) {
+      cursor = null;
+      seen.clear();
+      byId.clear();
+      listEl.innerHTML = `<div class="spinner"></div>`;
+    }
     try {
-      const items = await api(`/api/logs?category=${curCat}&keyword=${encodeURIComponent(kw)}&level=${level}&limit=300`);
-      if (!items.length) {
-        listEl.innerHTML = `<div class="panel-empty">暂无日志</div>`;
-        return;
+      const data = await api(`/api/logs/page?${queryString(f, reset ? null : cursor)}`);
+      const items = data.entries || [];
+      cursor = data.next || null;
+      const more = document.getElementById("log-more");
+      if (more) more.hidden = !cursor;
+      if (reset) {
+        if (!items.length) {
+          listEl.innerHTML = `<div class="panel-empty">暂无日志</div>`;
+        } else {
+          listEl.innerHTML = items.map(rowHtml).join("");
+          wireRows(listEl, items);
+        }
+        connectLive();
+      } else if (items.length) {
+        listEl.insertAdjacentHTML("beforeend", items.map(rowHtml).join(""));
+        wireRows(listEl, items);
       }
-      const levelTag = (lv) => lv === "error" ? `<span class="log-lv err">ERROR</span>`
-        : lv === "warn" ? `<span class="log-lv warn">WARN</span>`
-        : "";
-      const catTag = (c) => ({ runtime: "运行", pipeline: "生成", action: "操作", material: "素材", runlog: "课程日志" }[c] || c);
-      listEl.innerHTML = items.map((e, i) => `
-        <div class="log-row ${e.level === "error" ? "log-err" : e.level === "warn" ? "log-warn" : ""}">
-          <span class="log-ts">${esc((e.ts || "").replace("T", " ").slice(0, 19))}</span>
-          <span class="log-cat">${catTag(e.category)}</span>
-          ${levelTag(e.level)}
-          <span class="log-msg">${esc(e.message)}</span>
-          ${e.course_id ? `<button class="log-cid" data-cid="${esc(e.course_id)}">课程日志</button>` : ""}
-          <button class="log-more" data-i="${i}">详情</button>
-          ${e.detail ? `<div class="log-detail">${esc(e.detail.length > 120 ? e.detail.slice(0, 120) + "…" : e.detail)}</div>` : ""}
-        </div>`).join("");
-      listEl.querySelectorAll(".log-more").forEach((btn) => {
-        btn.onclick = () => showLogDetail(items[+btn.dataset.i]);
-      });
-      listEl.querySelectorAll(".log-cid").forEach((btn) => {
-        btn.onclick = () => showCourseLogs(btn.dataset.cid);
-      });
     } catch (err) {
-      listEl.innerHTML = `<div class="panel-empty">加载失败: ${esc(err.message)}</div>`;
+      if (reset) listEl.innerHTML = `<div class="panel-empty">加载失败: ${esc(err.message)}</div>`;
     }
   }
 
-  document.querySelectorAll(".log-tabs button").forEach((btn) => {
-    btn.onclick = () => {
-      document.querySelectorAll(".log-tabs button").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      curCat = btn.dataset.cat;
-      refresh();
+  function connectLive() {
+    if (state.logES) { state.logES.close(); state.logES = null; }
+    clearInterval(state.pollTimer);
+    const hint = document.getElementById("log-live-hint");
+    if (hint) hint.textContent = "实时推送已连接（SSE）";
+    if (!window.EventSource) {
+      if (hint) hint.textContent = "浏览器不支持 SSE，每 5 秒刷新";
+      clearInterval(state.pollTimer);
+      state.pollTimer = setInterval(() => refresh(true), 5000);
+      return;
+    }
+    const f = filters();
+    const p = new URLSearchParams();
+    Object.entries(f).forEach(([k, v]) => { if (v) p.set(k, v); });
+    p.set("tail", "1");
+    const es = new EventSource(`/api/logs/stream?${p.toString()}`);
+    state.logES = es;
+    es.addEventListener("log", (ev) => {
+      let data;
+      try { data = JSON.parse(ev.data); } catch { return; }
+      prependEntries(data.entries || []);
+    });
+    es.onerror = () => {
+      if (hint) hint.textContent = "实时推送重连中…";
     };
-  });
-  document.getElementById("log-refresh").onclick = refresh;
-  document.getElementById("log-kw").onkeydown = (e) => { if (e.key === "Enter") refresh(); };
-  document.getElementById("log-level").onchange = refresh;
+    es.onopen = () => { if (hint) hint.textContent = "实时推送已连接（SSE）"; };
+  }
 
-  refresh();
-  state.pollTimer = setInterval(refresh, 5000);
+  function renderTabs() {
+    const scope = SCOPES[curScope];
+    const tabsEl = document.getElementById("log-tabs");
+    tabsEl.innerHTML = scope.tabs.map((t) => `
+      <button data-cat="${esc(t.cat)}" class="${t.cat === curCat ? "active" : ""}">${esc(t.label)}</button>`).join("");
+    const hint = document.getElementById("log-scope-hint");
+    if (hint) hint.textContent = scope.hint;
+    const dl = document.getElementById("log-download-cat");
+    if (dl) dl.href = `/api/logs/export?category=${encodeURIComponent(curCat)}`;
+    tabsEl.querySelectorAll("button").forEach((btn) => {
+      btn.onclick = () => {
+        tabsEl.querySelectorAll("button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        curCat = btn.dataset.cat;
+        if (dl) dl.href = `/api/logs/export?category=${encodeURIComponent(curCat)}`;
+        refresh(true);
+      };
+    });
+  }
+
+  function setScope(scope) {
+    curScope = scope;
+    document.querySelectorAll(".log-scope button[data-scope]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.scope === scope);
+    });
+    curCat = SCOPES[scope].tabs[0].cat;
+    renderTabs();
+    refresh(true);
+  }
+
+  document.querySelectorAll(".log-scope button[data-scope]").forEach((btn) => {
+    btn.onclick = () => setScope(btn.dataset.scope);
+  });
+  document.getElementById("log-refresh").onclick = () => refresh(true);
+  document.getElementById("log-more").onclick = () => refresh(false);
+  document.getElementById("log-kw").onkeydown = (e) => { if (e.key === "Enter") refresh(true); };
+  document.getElementById("log-user").onkeydown = (e) => { if (e.key === "Enter") refresh(true); };
+  document.getElementById("log-course").onkeydown = (e) => { if (e.key === "Enter") refresh(true); };
+  document.getElementById("log-level").onchange = () => refresh(true);
+  document.getElementById("log-clear").onclick = () => {
+    const label = curScope === "audit" ? "审计日志" : "运行日志";
+    confirmDialog("清空日志",
+      `将清空「${label}」当前分类的当前文件，并删除它的归档文件。此操作不可恢复，确定继续？`,
+      async () => {
+        try {
+          const r = await api(`/api/logs/clear?category=${encodeURIComponent(curCat)}&archives=true`,
+            { method: "POST" });
+          toast(`已清空 ${(r.cleared || []).join(", ") || "日志"}，删除归档 ${r.removed_archives || 0} 个`);
+          refresh(true);
+        } catch (err) { toast(err.message); }
+      });
+  };
+
+  renderTabs();
+  refresh(true);
 }
 
 /* ---------------- log detail / per-course log modals ---------------- */
 function detailText(d) {
-  // T36: runlog details are structured objects now; legacy entries carry a
-  // plain string — render both (objects as pretty JSON)
+  // runlog details can be a plain string or a structured object.
   if (d == null) return "";
   if (typeof d === "string") return d;
   try { return JSON.stringify(d, null, 2); } catch { return String(d); }
@@ -3537,15 +3728,20 @@ function showLogDetail(e) {
     <div class="cal-panel" style="width:min(680px,94%)">
       <div class="cal-head"><b>日志详情</b><button class="cal-close" aria-label="关闭">✕</button></div>
       <div class="log-detail-grid">
-        <div><span class="log-dk">时间</span>${esc((e.ts || "").replace("T", " ").slice(0, 19))}</div>
+        <div><span class="log-dk">时间</span>${esc((e.ts || "").replace("T", " ").slice(0, 23))}</div>
         <div><span class="log-dk">类别</span>${esc(e.category || "")}</div>
         <div><span class="log-dk">级别</span>${esc(e.level || "info")}</div>
+        ${e.username || e.user_id ? `<div><span class="log-dk">用户</span>${esc(e.username || "")}${e.user_id ? ` <span class="log-dk">${esc(e.user_id)}</span>` : ""}</div>` : ""}
+        ${e.ip ? `<div><span class="log-dk">IP</span>${esc(e.ip)}</div>` : ""}
         ${e.stage ? `<div><span class="log-dk">阶段</span>${esc(e.stage)}</div>` : ""}
         ${e.course_id ? `<div><span class="log-dk">课程</span>${esc(e.course_id)}</div>` : ""}
+        ${e.run_id ? `<div><span class="log-dk">运行</span>${esc(e.run_id)}</div>` : ""}
+        ${e.request_id ? `<div><span class="log-dk">请求</span>${esc(e.request_id)}</div>` : ""}
         ${e.seq ? `<div><span class="log-dk">序号</span>${esc(e.seq)}</div>` : ""}
       </div>
       <div class="log-detail-msg">${esc(e.message || "")}</div>
       ${e.detail ? `<pre class="log-detail-pre">${esc(detailText(e.detail))}</pre>` : ""}
+      ${e.exc ? `<pre class="log-detail-pre">${esc(e.exc)}</pre>` : ""}
       <div class="form-actions" style="margin-top:14px">
         <button class="primary cal-close" style="flex:1">关闭</button>
       </div>
@@ -3567,8 +3763,15 @@ async function showCourseLogs(cid) {
   overlay.className = "cal-overlay";
   overlay.tabIndex = -1;
   overlay.innerHTML = `
-    <div class="cal-panel" style="width:min(760px,96%)">
-      <div class="cal-head"><b>课程日志 · ${esc(cid)}</b><button class="cal-close" aria-label="关闭">✕</button></div>
+    <div class="cal-panel" style="width:min(820px,96%)">
+      <div class="cal-head">
+        <b>课程日志 · ${esc(cid)}</b>
+        <div style="display:flex;gap:8px;align-items:center">
+          <select id="course-run-select" style="width:auto;max-width:280px" title="切换历史运行"></select>
+          <a id="course-run-download" href="/api/courses/${encodeURIComponent(cid)}/runlog/download" download style="font-size:12.5px">下载</a>
+          <button class="cal-close" aria-label="关闭">✕</button>
+        </div>
+      </div>
       <div class="course-log-list" style="max-height:60vh;overflow-y:auto;margin-top:10px">
         <div class="panel-empty">加载中…</div>
       </div>
@@ -3585,17 +3788,18 @@ async function showCourseLogs(cid) {
   document.body.appendChild(overlay);
   wireDialog(overlay, `课程日志 · ${cid}`);
   overlay.focus();
+
   const listEl = overlay.querySelector(".course-log-list");
-  try {
-    const data = await api(`/api/logs/course/${encodeURIComponent(cid)}?limit=500`);
-    const items = data.entries || [];
+  const selectEl = overlay.querySelector("#course-run-select");
+  const dlEl = overlay.querySelector("#course-run-download");
+  const catTag = (c) => ({ runtime: "运行", pipeline: "生成", action: "操作", runlog: "课程日志" }[c] || c);
+  const statusLabel = (s) => ({ running: "进行中", ready: "完成", error: "失败",
+    cancelled: "已取消", interrupted: "中断" }[s] || s || "未知");
+
+  function render(items) {
     if (!items.length) { listEl.innerHTML = `<div class="panel-empty">暂无日志</div>`; return; }
-    const catTag = (c) => ({ runtime: "运行", pipeline: "生成", action: "操作", runlog: "课程日志" }[c] || c);
-    // T36: fold entries into per-minute groups — each group shows its first
-    // 2 rows and a 「N 条」 header; clicking expands the rest. Entries with a
-    // detail payload (channel output / API-call summary) get a 详情 button
-    // that opens the structured JSON in a dialog; legacy entries without
-    // detail just render their message.
+    // Fold entries into per-minute groups; each group shows its first 2 rows
+    // and a 「N 条」 header. A detail payload opens the structured JSON dialog.
     const groups = [];
     for (const e of items) {
       const key = (e.ts || "").slice(0, 16);
@@ -3616,7 +3820,7 @@ async function showCourseLogs(cid) {
               <span class="log-ts">${esc((e.ts || "").replace("T", " ").slice(11, 19))}</span>
               <span class="log-cat">${catTag(e.category || "runlog")}</span>
               <span class="log-msg">${esc(e.message || "")}</span>
-              ${e.detail ? `<button class="log-detail-btn" data-detail="${gi}:${ei}">详情</button>` : ""}
+              ${e.detail || e.exc ? `<button class="log-detail-btn" data-detail="${gi}:${ei}">详情</button>` : ""}
             </div>`).join("")}
         </div>
       </div>`).join("");
@@ -3634,6 +3838,32 @@ async function showCourseLogs(cid) {
         if (entry) showLogDetail({ ...entry, category: entry.category || "runlog", course_id: cid });
       };
     });
+  }
+
+  async function load(runId) {
+    listEl.innerHTML = `<div class="panel-empty">加载中…</div>`;
+    if (dlEl) dlEl.href = `/api/courses/${encodeURIComponent(cid)}/runlog/download?run=${encodeURIComponent(runId || "")}`;
+    try {
+      const q = new URLSearchParams({ limit: "1000" });
+      if (runId) q.set("run", runId);
+      if (runId) q.set("include_global", "0");
+      const data = await api(`/api/logs/course/${encodeURIComponent(cid)}?${q.toString()}`);
+      render(data.entries || []);
+    } catch (err) {
+      listEl.innerHTML = `<div class="panel-empty">加载失败: ${esc(err.message)}</div>`;
+    }
+  }
+
+  try {
+    const data = await api(`/api/courses/${encodeURIComponent(cid)}/runs`);
+    const runs = data.runs || [];
+    selectEl.innerHTML = runs.map((r) => `
+      <option value="${esc(r.run_id)}">
+        ${r.current ? "当前 · " : ""}${esc(r.run_id)} · ${statusLabel(r.status)} · ${esc((r.started_at || "").replace("T", " ").slice(0, 19))}
+      </option>`).join("");
+    if (data.current) selectEl.value = data.current;
+    selectEl.onchange = () => load(selectEl.value);
+    await load(selectEl.value);
   } catch (err) {
     listEl.innerHTML = `<div class="panel-empty">加载失败: ${esc(err.message)}</div>`;
   }

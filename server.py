@@ -10,14 +10,18 @@ one provider.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import threading
 import time
+import traceback
 import uuid
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -42,16 +46,37 @@ from pipeline.transcribe import (
 from pipeline.align import fuse, embedded_trust
 from pipeline import backup as backup_mod
 from pipeline import health as health_mod
-from pipeline import logs as logs_mod
+from pipeline import logging_core
+from pipeline.runlog import RunLogStore
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 
 
 def log_event(category: str, message: str, **kw) -> None:
-    logs_mod.log_event(category, message, data_dir=DATA_DIR, **kw)
+    logging_core.log_event(category, message, data_dir=DATA_DIR, **kw)
 
-MEDIA_DIR = DATA_DIR / "media"          # legacy: direct uploads (still readable)
+
+def _audit(request: Request, category: str, message: str, **kw) -> None:
+    """Write an audit entry with the actor attached.
+
+    The old action log only said *what* happened; in a multi-user install the
+    first follow-up question is always *who*.  Pull the identity from the auth
+    middleware's ``request.state`` so every call site gets it for free.
+    """
+    try:
+        user = _user(request) or {}
+    except Exception:
+        user = {}
+    log_event(
+        category, message,
+        user_id=user.get("id", ""),
+        username=user.get("username", ""),
+        ip=_client_ip(request),
+        request_id=getattr(request.state, "request_id", ""),
+        **kw,
+    )
+
 MATERIALS_DIR = DATA_DIR / "materials"  # material-centric storage: materials/<mid>/...
 COURSES_DIR = DATA_DIR / "courses"
 APP_DIR = BASE_DIR / "app"
@@ -73,14 +98,24 @@ def _copy_upload_limited(src, dest: Path) -> None:
                 raise HTTPException(413, "文件超过 2GB 上限")
             fh.write(chunk)
 
-for d in (DATA_DIR, MEDIA_DIR, MATERIALS_DIR, COURSES_DIR):
+for d in (DATA_DIR, MATERIALS_DIR, COURSES_DIR):
     d.mkdir(parents=True, exist_ok=True)
+
+# Unified logging: one handler writes data/logs/*.jsonl for every pipeline
+# module that uses logging.getLogger("deepread.…"). Console output stays
+# opt-in (DEEPREAD_LOG_CONSOLE=1), so container stdout is unchanged by default.
+logging_core.configure(DATA_DIR)
+try:
+    _RUNLOG_KEEP_ENV = max(1, int(os.environ.get("DEEPREAD_RUNLOG_KEEP", "20")))
+except (TypeError, ValueError):
+    _RUNLOG_KEEP_ENV = 20
+RUNLOG = RunLogStore(lambda: COURSES_DIR, keep=_RUNLOG_KEEP_ENV)
 
 health_mod.configure(DATA_DIR / "model_health.json")
 
 # auth database (users / sessions / ownership / grants) + first-run admin
 db.init_db()
-_BOOTSTRAP_ADMIN = auth.bootstrap_admin()
+auth.bootstrap_admin()
 
 app = FastAPI(title="DeepRead")
 
@@ -96,15 +131,44 @@ _ADMIN_PREFIXES = ("/api/config", "/api/backups", "/api/logs", "/api/admin")
 
 @app.middleware("http")
 async def auth_guard(request: Request, call_next):
+    request.state.request_id = uuid.uuid4().hex[:12]
+    request.state.started_at = time.monotonic()
     path = request.url.path
+
+    async def _observe():
+        """Attach the request id and persist 5xx / very slow requests."""
+        response = await call_next(request)
+        elapsed = int((time.monotonic() - request.state.started_at) * 1000)
+        response.headers["X-Request-ID"] = request.state.request_id
+        user = getattr(request.state, "user", None) or {}
+        if response.status_code >= 500:
+            log_event("runtime", f"HTTP {response.status_code} {request.method} {path}",
+                      level="error", duration_ms=elapsed,
+                      request_id=request.state.request_id,
+                      user_id=user.get("id", ""),
+                      username=user.get("username", ""),
+                      ip=_client_ip(request),
+                      method=request.method, path=path,
+                      status_code=response.status_code)
+        elif elapsed >= 5000:
+            log_event("runtime", f"慢请求 {elapsed}ms {request.method} {path}",
+                      level="warn", duration_ms=elapsed,
+                      request_id=request.state.request_id,
+                      user_id=user.get("id", ""),
+                      username=user.get("username", ""),
+                      ip=_client_ip(request),
+                      method=request.method, path=path,
+                      status_code=response.status_code)
+        return response
+
     if path in _PUBLIC_PATHS or path.startswith(_PUBLIC_PREFIXES):
-        return await call_next(request)
+        return await _observe()
     # Signed media URLs (for ASR engines to download audio in filetrans mode):
     # the HMAC token IS the credential — there is no session cookie on an
     # external request through Tailscale Funnel. Token validity is checked
     # inside the handler.
     if path.startswith("/media/") and path.endswith("/audio.mp3"):
-        return await call_next(request)
+        return await _observe()
     token = request.cookies.get(auth.COOKIE_NAME, "")
     user = db.session_user(auth._token_hash(token)) if token else None
     if not user:
@@ -114,7 +178,30 @@ async def auth_guard(request: Request, call_next):
     if path.startswith(_ADMIN_PREFIXES) and user.get("role") != "admin":
         return JSONResponse({"detail": "仅管理员可执行此操作"}, status_code=403)
     request.state.user = user
-    return await call_next(request)
+    return await _observe()
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception(request: Request, exc: Exception):
+    """Last-resort 500 handler: persist the traceback before answering.
+
+    Uvicorn prints it to stdout, but that stream is not queryable from the
+    admin log page and is lost on container replacement. This is the one place
+    that guarantees a stack trace lands in ``runtime.jsonl``.
+    """
+    user = getattr(request.state, "user", None) or {}
+    log_event(
+        "runtime", f"未处理异常: {type(exc).__name__}",
+        level="error",
+        detail=traceback.format_exc(),
+        request_id=getattr(request.state, "request_id", ""),
+        user_id=user.get("id", ""),
+        username=user.get("username", ""),
+        ip=_client_ip(request),
+        method=request.method,
+        path=request.url.path,
+    )
+    return JSONResponse({"detail": "服务器内部错误"}, status_code=500)
 
 
 def _user(request: Request) -> dict[str, Any]:
@@ -229,13 +316,25 @@ async def login(request: Request):
     username = (body.get("username") or "").strip()
     password = body.get("password") or ""
     key = _login_key(request, username)
-    _enforce_login_rate(key)
+    try:
+        _enforce_login_rate(key)
+    except HTTPException:
+        log_event("action", "登录被限流", level="warn",
+                  username=username, ip=_client_ip(request),
+                  request_id=getattr(request.state, "request_id", ""))
+        raise
     user = db.get_user_by_name(username)
     if not user or not auth.verify_password(password, user["password_hash"]):
         _record_login_failure(key)
+        log_event("action", "登录失败：用户名或密码错误",
+                  level="warn", username=username, ip=_client_ip(request),
+                  request_id=getattr(request.state, "request_id", ""))
         raise HTTPException(401, "用户名或密码错误")
     if user.get("disabled"):
         _record_login_failure(key)
+        log_event("action", "登录失败：账号已被禁用",
+                  level="warn", username=username, ip=_client_ip(request),
+                  request_id=getattr(request.state, "request_id", ""))
         raise HTTPException(403, "账号已被禁用")
     _clear_login_failures(key)
     resp = JSONResponse({"ok": True, "user": {
@@ -243,6 +342,10 @@ async def login(request: Request):
         "role": user["role"],
     }})
     auth.issue_login(resp, user["id"])
+    log_event("action", "登录成功",
+              user_id=user["id"], username=user["username"],
+              ip=_client_ip(request),
+              request_id=getattr(request.state, "request_id", ""))
     return resp
 
 
@@ -283,8 +386,8 @@ def list_all_users(request: Request):
 def admin_list_users(request: Request):
     _admin(request)
     users = db.list_users()
-    # the bootstrap admin (env-configurable, default Jeffrey) owns the legacy
-    # data migration and must never be demoted/deleted from the UI
+    # the bootstrap admin (env-configurable, default Jeffrey) must never be
+    # demoted/deleted from the UI
     builtin = auth.admin_username()
     for u in users:
         u["builtin_admin"] = u.get("username") == builtin
@@ -303,7 +406,7 @@ async def admin_create_user(request: Request):
     if db.get_user_by_name(username):
         raise HTTPException(409, "用户名已存在")
     user = db.create_user(username, auth.hash_password(password), role)
-    log_event("action", f"创建用户「{username}」({role})")
+    _audit(request, "action", f"创建用户「{username}」({role})")
     return {k: user[k] for k in ("id", "username", "role", "disabled")}
 
 
@@ -328,7 +431,7 @@ async def admin_update_user(uid: str, request: Request):
     if body.get("password"):
         db.set_user_password(uid, auth.hash_password(body["password"]))
         db.delete_sessions_for_user(uid)
-    log_event("action", f"更新用户「{target['username']}」")
+    _audit(request, "action", f"更新用户「{target['username']}」")
     return {"ok": True}
 
 
@@ -341,7 +444,7 @@ def admin_delete_user(uid: str, request: Request):
     if target["username"] == auth.admin_username():
         raise HTTPException(400, "不能删除内置管理员")
     db.delete_user(uid)
-    log_event("action", f"删除用户「{target['username']}」")
+    _audit(request, "action", f"删除用户「{target['username']}」")
     return {"ok": True}
 
 
@@ -361,7 +464,7 @@ async def admin_grant_course(cid: str, request: Request):
     if not db.get_user(uid):
         raise HTTPException(404, "用户不存在")
     db.grant_course(cid, uid)
-    log_event("action", f"分配课程「{cid}」给用户", course_id=cid)
+    _audit(request, "action", f"分配课程「{cid}」给用户", course_id=cid)
     return {"ok": True}
 
 
@@ -369,7 +472,7 @@ async def admin_grant_course(cid: str, request: Request):
 def admin_revoke_course(cid: str, uid: str, request: Request):
     _admin(request)
     db.revoke_course(cid, uid)
-    log_event("action", f"撤销课程「{cid}」的用户授权", course_id=cid)
+    _audit(request, "action", f"撤销课程「{cid}」的用户授权", course_id=cid)
     return {"ok": True}
 
 
@@ -385,7 +488,7 @@ async def admin_put_settings(request: Request):
     body = await request.json()
     if "allow_user_generate" in body:
         db.set_setting("allow_user_generate", "1" if body["allow_user_generate"] else "0")
-    log_event("action", f"更新设置：允许普通用户生成 = {db.get_setting('allow_user_generate', '1')}")
+    _audit(request, "action", f"更新设置：允许普通用户生成 = {db.get_setting('allow_user_generate', '1')}")
     return {"ok": True}
 
 
@@ -455,67 +558,10 @@ def load_config() -> dict[str, Any]:
         # holds all other settings, and skipping the merge here used to reset
         # them to defaults on the next load.
         cfg.update({k: v for k, v in stored.items() if k in DEFAULT_CONFIG})
-        if not stored.get("providers"):
-            # migrate legacy flat configs (single API or two-group) into providers
-            legacy_groups = []
-            if stored.get("base_url") or stored.get("api_key"):
-                legacy_groups.append({
-                    "name": "旧配置",
-                    "base_url": stored.get("base_url", ""),
-                    "api_key": stored.get("api_key", ""),
-                })
-            for gname, prefix in (("转写(旧)", "asr_"), ("Chat(旧)", "chat_")):
-                if stored.get(f"{prefix}base_url") or stored.get(f"{prefix}api_key"):
-                    legacy_groups.append({
-                        "name": gname,
-                        "base_url": stored.get(f"{prefix}base_url", ""),
-                        "api_key": stored.get(f"{prefix}api_key", ""),
-                    })
-            if legacy_groups:
-                providers = []
-                for g in legacy_groups:
-                    providers.append({
-                        "id": uuid.uuid4().hex[:8],
-                        "name": g["name"],
-                        "base_url": g["base_url"],
-                        "api_key": g["api_key"],
-                    })
-                cfg["providers"] = providers
-                cfg["asr_provider"] = providers[0]["id"]
-                cfg["chat_provider"] = providers[-1]["id"]
-                cfg["asr_model"] = stored.get("transcribe_model") or stored.get("asr_model") or ""
-                cfg["chat_model"] = stored.get("chat_model") or ""
-                # persist the migration so provider ids stay stable across restarts
-                save_config(cfg)
-        # the old priority lists carried the effective model when none was set
+        # keep the effective single model in sync with the multi-select list
         for role in ("chat", "asr", "vision"):
             if not cfg.get(f"{role}_model") and cfg.get(f"{role}_models"):
                 cfg[f"{role}_model"] = cfg[f"{role}_models"][0]
-        # Legacy single-engine migration: the tencent provider used to carry a
-        # single `engine` field. Engines are now a multi-select pool that lives
-        # in global_models[pid] and is referenced by the ASR role (asr_models)
-        # exactly like models. Carry the stored choice over once, then strip
-        # the old key — the value was the user's explicit pick, not a default.
-        migrated = False
-        for p in cfg.get("providers") or []:
-            if (p.get("kind") or "") != "tencent":
-                continue
-            eng = str(p.pop("engine", "") or "").strip()
-            if not eng:
-                continue
-            pid = p.get("id") or ""
-            pool = dict(cfg.get("global_models") or {})
-            lst = list(pool.get(pid) or [])
-            if eng not in lst:
-                lst.append(eng)
-            pool[pid] = lst
-            cfg["global_models"] = pool
-            if (cfg.get("asr_provider") or "") == pid and not (cfg.get("asr_models") or []):
-                cfg["asr_models"] = [eng]
-                cfg["asr_model"] = eng
-            migrated = True
-        if migrated:
-            save_config(cfg)
     return cfg
 
 
@@ -666,52 +712,21 @@ def course_dir(cid: str) -> Path:
 
 
 # ---- per-course runlog -----------------------------------------------------
-# runlog.jsonl: one JSONL entry per pipeline stage transition for THIS course.
-# Every new generation run rotates the previous file to runlog.1.jsonl ... .9
-# (10 runs kept: current + 9 archives); the incremental read API keys off seq.
-
-_RUNLOG_LOCK = threading.Lock()
-_RUNLOG_KEEP = 9   # archives .1-.9; plus the current file = 10 runs
+# See pipeline/runlog.py: runlog.jsonl is the active run, runlog-<run_id>.jsonl
+# are archived runs, and runs.json indexes them. seq is cached in memory.
 
 
-def rotate_runlog(cid: str) -> None:
-    """Start-of-run rotation: runlog.jsonl -> runlog.1.jsonl -> ... -> .9."""
-    d = course_dir(cid)
+def rotate_runlog(cid: str) -> str:
+    """Archive the previous run and start a new one; returns the new run id."""
     try:
-        with _RUNLOG_LOCK:
-            current = d / "runlog.jsonl"
-            if not current.exists():
-                return
-            for i in range(_RUNLOG_KEEP, 0, -1):
-                older = d / f"runlog.{i}.jsonl"
-                newer = (d / f"runlog.{i - 1}.jsonl") if i > 1 else current
-                if newer.exists():
-                    os.replace(newer, older)
-    except Exception:
-        pass  # logging must never break the pipeline
+        return RUNLOG.start(cid)
+    except Exception:  # noqa: BLE001 — logging must never break the pipeline
+        return ""
 
 
 def append_runlog(cid: str, entry: dict[str, Any]) -> None:
-    """Append one entry to runlog.jsonl. seq is the 1-based line number within
-    the current run — the incremental read API (?after=<seq>) keys off it."""
-    try:
-        with _RUNLOG_LOCK:
-            path = course_dir(cid) / "runlog.jsonl"
-            seq = 0
-            if path.exists():
-                try:
-                    with path.open("r", encoding="utf-8") as fh:
-                        for _ in fh:
-                            seq += 1
-                except OSError:
-                    seq = 0
-            entry["seq"] = seq + 1
-            entry.setdefault("ts", datetime.now().astimezone().isoformat(timespec="seconds"))
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except Exception:
-        pass  # logging must never break the pipeline
+    """Append one entry to the active run (seq/run_id/ts assigned)."""
+    RUNLOG.append(cid, entry)
 
 
 def _calibration_path(cid: str, uid: str) -> Path:
@@ -720,15 +735,7 @@ def _calibration_path(cid: str, uid: str) -> Path:
 
 
 def _load_calibration(cid: str, uid: str) -> dict[str, Any]:
-    cal = read_json(_calibration_path(cid, uid), {}) or {}
-    # one-time migration: legacy shared calibration belongs to the bootstrap admin
-    if not cal and _BOOTSTRAP_ADMIN and uid == _BOOTSTRAP_ADMIN["id"]:
-        legacy = course_dir(cid) / "calibration.json"
-        if legacy.exists():
-            cal = read_json(legacy, {}) or {}
-            if cal:
-                write_json(_calibration_path(cid, uid), cal)
-    return cal
+    return read_json(_calibration_path(cid, uid), {}) or {}
 
 
 # ---- deleted sentences (course-wide, not per user) -------------------------
@@ -865,14 +872,20 @@ def set_stage(cid: str, stage: str, detail: str = "", progress: float | None = N
         # flags vanish)
         if status.get("stage") in ("cancelled",) and stage not in ("cancelled",):
             raise PipelineCancelled()
-        status.update({
-            "stage": stage,
-            "detail": detail,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        })
-        if progress is not None:
-            status["progress"] = round(max(0.0, min(1.0, progress)), 3)
-        write_json(course_dir(cid) / "status.json", status)
+        new_progress = (round(max(0.0, min(1.0, progress)), 3)
+                        if progress is not None else status.get("progress"))
+        # A repeated heartbeat with the same stage/detail/percentage is not
+        # new information; skip the full status.json rewrite. Milestones and
+        # real progress changes still write immediately (tests rely on it).
+        if not (status.get("stage") == stage and status.get("detail") == detail
+                and new_progress == status.get("progress")):
+            status.update({
+                "stage": stage,
+                "detail": detail,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "progress": new_progress,
+            })
+            write_json(course_dir(cid) / "status.json", status)
     if runlog:
         # per-course runlog: every stage transition lands here too (separate
         # lock — the course lock is not reentrant and is already held above)
@@ -883,12 +896,22 @@ def set_stage(cid: str, stage: str, detail: str = "", progress: float | None = N
             "progress": status.get("progress"),
             "level": "error" if stage == "error" else ("warn" if stage == "cancelled" else "info"),
         })
+    if stage in ("ready", "error", "cancelled"):
+        # terminal state: seal the run so the history list shows its outcome
+        try:
+            RUNLOG.finish(cid, stage)
+        except Exception:  # noqa: BLE001 — logging must never break the pipeline
+            pass
+        with _RUNLOG_TICK_LOCK:
+            _RUNLOG_TICK_AT.pop(cid, None)
+            _RUNLOG_TICK_LAST.pop(cid, None)
+            _RUNLOG_TICK_PENDING.pop(cid, None)
 
 
-# In-stage progress ticks DO reach the run log — the log view polls every 2.5s,
-# so anything faster than that is invisible on screen while still costing disk.
-# 1.5s per course keeps the log feeling live without one line per worker
-# callback (a 80-frame OCR pass would otherwise add 80 lines).
+# In-stage progress ticks DO reach the run log — the log view streams over SSE,
+# so anything faster than a human can read is invisible on screen while still
+# costing disk. 1.5s per course keeps the log feeling live without one line per
+# worker callback (a 80-frame OCR pass would otherwise add 80 lines).
 RUNLOG_TICK_MIN_GAP = 1.5
 # A tick whose overall progress barely moved is noise, not news: 抽帧 advances
 # ~0.002 per frame and the caption-band scan ~0.01 per heartbeat, so the 1.5s
@@ -984,8 +1007,16 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
     media_path = Path(meta.get("media_path", ""))
     started = _time.time()
     _result: dict[str, Any] = {"done": False}
-    # new run -> archive the previous run's per-course log (10 runs kept)
-    rotate_runlog(cid)
+    # new run -> archive the previous run's per-course log; the run id makes
+    # every archived run addressable by the API/UI
+    _run_id = rotate_runlog(cid)
+    if _run_id:
+        try:
+            _st = read_json(cdir / "status.json", {}) or {}
+            _st["run_id"] = _run_id
+            write_json(cdir / "status.json", _st)
+        except Exception:  # noqa: BLE001 — best-effort marker
+            pass
     # T35: dead runs (error/cancelled, older than 7 days) still hold their
     # audio/ + ocr_frames/ — sweep them once per run, never per course
     _sweep_stale_intermediates()
@@ -1284,15 +1315,18 @@ def run_pipeline(cid: str, timeout_sec: int = 7200, channels: set[str] | None = 
             # (audio/ + ocr_frames/, 300-400MB per course)
             _cleanup_course_intermediates(cid)
             log_event("pipeline", f"课程生成完成", course_id=cid,
+                      run_id=_run_id,
                       detail=f"通道: {sorted(channels)}, 句子数: {len(segments)}")
         except PipelineCancelled:
             prog = (read_json(cdir / "status.json", {}) or {}).get("progress", 0)
             set_stage(cid, "cancelled", "任务已取消", prog)
-            log_event("pipeline", "课程生成被取消", course_id=cid, level="warn")
+            log_event("pipeline", "课程生成被取消", course_id=cid, run_id=_run_id,
+                      level="warn")
         except Exception as exc:  # noqa: BLE001 — surface any pipeline failure to the UI
             set_stage(cid, "error", f"{type(exc).__name__}: {exc}")
             log_event("pipeline", f"课程生成失败: {type(exc).__name__}", course_id=cid,
-                      detail=str(exc), level="error")
+                      run_id=_run_id,
+                      detail=traceback.format_exc(), level="error")
     finally:
         _result["done"] = True
         JOBS.pop(cid, None)
@@ -1361,8 +1395,8 @@ async def put_config(request: Request):
                 # absent = keep, "" = clear — the same contract as api_key.
                 # The old `p.get(f) or prev.get(f)` fallback resurrected a
                 # stored value, so a saved value could never be un-set.
-                # `engine` is gone from providers: engines are a multi-select
-                # pool in global_models (load_config migrates the legacy key).
+                # `engine` is not part of a provider: engines are a multi-select
+                # pool in global_models, referenced by asr_models.
                 for f in ("app_id", "region"):
                     if f in p:
                         entry[f] = str(p[f] or "").strip()
@@ -1435,8 +1469,8 @@ async def put_config(request: Request):
                 "请改选 OpenAI 兼容的 API")
         repaired = _pick_role_provider(providers_now, role)   # stale data: fix it
         cfg[key] = repaired
-        log_event("action", f"「{ROLE_LABEL[role]}」的提供商不可用，已自动改选",
-                  detail=f"{pid} -> {repaired or '(空)'}", level="warn")
+        _audit(request, "action", f"「{ROLE_LABEL[role]}」的提供商不可用，已自动改选",
+               detail=f"{pid} -> {repaired or '(空)'}", level="warn")
     # keep "the first selected model" and the single-model field in sync so
     # every pipeline path (multi or single) sees the same primary
     for role in ("chat", "asr", "vision"):
@@ -1458,12 +1492,12 @@ async def put_config(request: Request):
         cfg[single_key] = picks[0] if picks else ""
     save_config(cfg)
     changed = [k for k in body if k in DEFAULT_CONFIG]
-    log_event("action", "修改模型/系统配置", detail="字段: " + ", ".join(changed[:10]))
+    _audit(request, "action", "修改模型/系统配置", detail="字段: " + ", ".join(changed[:10]))
     return {"ok": True}
 
 
 @app.get("/api/config/models")
-async def list_models(provider_id: str = ""):
+async def list_models(request: Request, provider_id: str = ""):
     """Fetch the model list from a provider (default: active chat provider)."""
     import httpx
 
@@ -1500,7 +1534,7 @@ async def list_models(provider_id: str = ""):
     pool[pid] = merged
     cfg["global_models"] = pool
     save_config(cfg)
-    log_event("action", "获取模型列表并保存", detail=f"provider={pid} models={len(merged)}")
+    _audit(request, "action", "获取模型列表并保存", detail=f"provider={pid} models={len(merged)}")
     # tag each model with what it can do so the UI can show a capability chip
     from pipeline.model_kind import classify_many
     return {"models": ids, "caps": classify_many(ids), "saved_models": merged}
@@ -1782,11 +1816,11 @@ def list_backups():
 
 
 @app.post("/api/backups/create")
-def create_backup_now():
+def create_backup_now(request: Request):
     path = backup_mod.create_backup(DATA_DIR, BACKUPS_DIR, note="manual",
                                     include_media=bool(load_config().get("backup_include_media", True)))
     run_retention()
-    log_event("action", "手动创建备份", detail=path.name)
+    _audit(request, "action", "手动创建备份", detail=path.name)
     return {"ok": True, "file": path.name}
 
 
@@ -1828,8 +1862,8 @@ async def restore_backup(request: Request):
         tmp_path = Path(tmp.name)
     try:
         result = backup_mod.restore_backup(DATA_DIR, tmp_path)
-        log_event("action", "从备份恢复数据",
-                  detail=f"{result.get('courses', 0)} 门课程, {result.get('materials', 0)} 个素材")
+        _audit(request, "action", "从备份恢复数据",
+               detail=f"{result.get('courses', 0)} 门课程, {result.get('materials', 0)} 个素材")
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     finally:
@@ -1871,19 +1905,10 @@ def material_dir(mid: str) -> Path:
 
 
 def find_media_file(mat: dict[str, Any]) -> Path | None:
-    """Resolve a material's media file, checking legacy media dir too."""
+    """Resolve a material's media file from its stored media_path."""
     p = mat.get("media_path", "")
     if p and Path(p).exists():
         return Path(p)
-    mid = mat.get("id", "")
-    name = mat.get("filename", "")
-    # legacy layout: data/media/<mid>.<ext>
-    if name:
-        legacy = MEDIA_DIR / name
-        if legacy.exists():
-            return legacy
-    for cand in MEDIA_DIR.glob(f"{mid}.*"):
-        return cand
     return None
 
 
@@ -1951,7 +1976,7 @@ async def material_upload(request: Request, file: UploadFile = File(...)):
         "created_at": datetime.now(timezone.utc).isoformat(),
     })
     db.set_material_owner(mid, user["id"])
-    log_event("material", f"上传素材「{title}」", detail=f"{file.filename} ({kind})")
+    _audit(request, "material", f"上传素材「{title}」", detail=f"{file.filename} ({kind})")
     return {"id": mid, "title": title, "kind": kind}
 
 
@@ -1993,7 +2018,7 @@ async def material_import(request: Request):
     })
     db.set_material_owner(mid, user["id"])
     threading.Thread(target=_download_material, args=(mid, url), daemon=True).start()
-    log_event("material", f"链接导入素材", detail=url)
+    _audit(request, "material", "链接导入素材", detail=url)
     return {"id": mid, "title": url}
 
 
@@ -2047,7 +2072,7 @@ def material_reimport(mid: str, request: Request):
     url = (mat.get("source_url") or "").strip()
     if not url:
         raise HTTPException(400, "该素材是上传文件，没有可重试的链接")
-    # legacy rows may hold a garbage URL: reject it instead of retrying forever
+    # stored rows may hold a garbage URL: reject it instead of retrying forever
     if not _valid_source_url(url):
         raise HTTPException(400, "请输入合法链接（需以 http:// 或 https:// 开头）")
     if mat.get("status") == "downloading":
@@ -2056,26 +2081,8 @@ def material_reimport(mid: str, request: Request):
                 "filename": "", "media_path": "", "duration": 0})
     write_json(mdir / "material.json", mat)
     threading.Thread(target=_download_material, args=(mid, url), daemon=True).start()
-    log_event("material", "重试导入素材", detail=url)
+    _audit(request, "material", "重试导入素材", detail=url)
     return {"ok": True}
-
-
-def _linked_course_id(mid: str, hint: str = "") -> str:
-    """Resolve the course generated from a material.
-
-    ``material.course_id`` is the normal link, but older materials lost it
-    (or their course was created by a build that did not write it back), so
-    fall back to scanning course meta for ``material_id == mid``.
-    """
-    if hint and course_dir(hint).is_dir():
-        return hint
-    for cdir in COURSES_DIR.iterdir():
-        if not cdir.is_dir():
-            continue
-        meta = read_json(cdir / "meta.json", {}) or {}
-        if meta.get("material_id") == mid:
-            return cdir.name
-    return ""
 
 
 @app.post("/api/materials/{mid}/rename")
@@ -2093,17 +2100,14 @@ async def material_rename(mid: str, request: Request):
     if not title:
         raise HTTPException(400, "名称不能为空")
     mat["title"] = title
-    # keep the linked course title in sync; also repair a missing back-link so
-    # later renames do not have to scan
-    cid = _linked_course_id(mid, mat.get("course_id", ""))
-    if cid and not mat.get("course_id"):
-        mat["course_id"] = cid
+    # keep the linked course title in sync
+    cid = mat.get("course_id", "")
     write_json(mdir / "material.json", mat)
     if cid:
         cmeta = read_json(course_dir(cid) / "meta.json", {}) or {}
         cmeta["title"] = title
         write_json(course_dir(cid) / "meta.json", cmeta)
-    log_event("material", f"重命名素材：「{old_title}」→「{title}」")
+    _audit(request, "material", f"重命名素材：「{old_title}」→「{title}」")
     return {"ok": True}
 
 
@@ -2118,11 +2122,8 @@ def material_delete(mid: str, request: Request):
     if course_id and (COURSES_DIR / course_id).exists():
         raise HTTPException(409, f"该素材已生成课程「{course_id}」，请先删除课程")
     shutil.rmtree(mdir, ignore_errors=True)
-    # also clean legacy media if it lives there
-    for f in MEDIA_DIR.glob(f"{mid}.*"):
-        f.unlink(missing_ok=True)
     db.delete_material_owner(mid)
-    log_event("material", f"删除素材「{mat.get('title', mid)}」")
+    _audit(request, "material", f"删除素材「{mat.get('title', mid)}」")
     return {"ok": True}
 
 
@@ -2218,7 +2219,7 @@ async def material_generate(mid: str, request: Request):
     threading.Thread(target=run_pipeline, args=(cid,),
                      kwargs={"channels": channels, "timeout_sec": tmo},
                      daemon=True).start()
-    log_event("action", f"生成课程（通道: {', '.join(sorted(channels))}）", course_id=cid)
+    _audit(request, "action", f"生成课程（通道: {', '.join(sorted(channels))}）", course_id=cid)
     return {"id": cid, "title": mat.get("title")}
 
 
@@ -2312,97 +2313,266 @@ def media_audio_signed(mid: str, request: Request, token: str = "", e: int = 0):
 
 # ---------------------------------------------------------------- API: logs
 
-@app.get("/api/logs")
-def query_logs(category: str = "all", keyword: str = "", level: str = "", limit: int = 300):
-    """Query logs. category: all | runtime | pipeline | action | material."""
-    cats = {"all": ["runtime", "pipeline", "action", "material"],
-            "runtime": ["runtime"],
-            "pipeline": ["pipeline"],
-            "action": ["action"],
-            "material": ["material"]}.get(category,
-            ["runtime", "pipeline", "action", "material"])
-    return logs_mod.query_logs(DATA_DIR, cats, keyword=keyword, limit=min(limit, 1000), level=level)
+_LOG_CATEGORIES = {
+    "all": list(logging_core.CATEGORIES),
+    "audit": ["action", "material"],
+    "run": ["pipeline", "runtime"],
+    "runtime": ["runtime"],
+    "pipeline": ["pipeline"],
+    "action": ["action"],
+    "material": ["material"],
+}
+
+
+def _log_categories(category: str) -> list[str]:
+    return _LOG_CATEGORIES.get(category, _LOG_CATEGORIES["all"])
+
+
+def _sse(payload: Any, event: str = "log") -> str:
+    return (f"event: {event}\n"
+            f"data: {json.dumps(payload, ensure_ascii=False)}\n\n")
+
+
+def _matches_live(entry: dict[str, Any], *, level: str, keyword: str,
+                  course_id: str, user_id: str, since: str) -> bool:
+    if level and entry.get("level") != level:
+        return False
+    if since and str(entry.get("ts", "")) < since:
+        return False
+    if course_id and entry.get("course_id") != course_id:
+        return False
+    if user_id and entry.get("user_id") != user_id:
+        return False
+    if keyword and keyword not in json.dumps(entry, ensure_ascii=False).lower():
+        return False
+    return True
+
+
+@app.get("/api/logs/page")
+def query_logs_page(category: str = "all", keyword: str = "", level: str = "",
+                    limit: int = 200, since: str = "", until: str = "",
+                    course_id: str = "", user_id: str = "",
+                    before_ts: str = "", before_id: str = ""):
+    """Cursor-paginated log query: ``{"entries": [...], "next": {...}|null}``."""
+    return logging_core.query_logs_page(
+        DATA_DIR, _log_categories(category), keyword=keyword, limit=limit,
+        level=level, since=since, until=until, course_id=course_id,
+        user_id=user_id, before_ts=before_ts, before_id=before_id)
+
+
+@app.get("/api/logs/meta")
+def logs_meta():
+    """Categories, labels and available files (current + archives)."""
+    return {
+        "categories": [
+            {"key": cat, "label": logging_core.CATEGORY_LABELS.get(cat, cat),
+             "files": logging_core.list_log_files(DATA_DIR, cat)}
+            for cat in logging_core.CATEGORIES
+        ],
+        "levels": ["debug", "info", "warn", "error"],
+    }
+
+
+@app.post("/api/logs/clear")
+def clear_logs_endpoint(request: Request, category: str = "all",
+                        archives: bool = True):
+    """Empty the selected log files and delete their archives (admin only).
+
+    A real clear: the old UI only blanked the DOM while the server file kept
+    every line. This is irreversible, so the UI asks for confirmation.
+    """
+    cats = _log_categories(category)
+    result = logging_core.clear_logs(DATA_DIR, cats, include_archives=archives)
+    _audit(request, "action", f"清空日志：{category}",
+           detail=f"清除 {', '.join(result['cleared']) or '无'}；"
+                  f"删除归档 {result['removed_archives']} 个")
+    return result
+
+
+@app.get("/api/logs/stream")
+async def stream_logs(request: Request, category: str = "all", level: str = "",
+                      keyword: str = "", course_id: str = "", user_id: str = "",
+                      since: str = "", tail: int = 1):
+    """Server-sent events: new global log entries as they are appended."""
+    cats = _log_categories(category)
+    offsets = (logging_core.file_end_offsets(DATA_DIR, cats) if tail
+               else {cat: 0 for cat in cats})
+
+    async def gen():
+        nonlocal offsets
+        idle = 0
+        while True:
+            if await request.is_disconnected():
+                return
+            try:
+                entries, offsets = logging_core.read_log_tail(
+                    DATA_DIR, cats, offsets)
+            except Exception:  # noqa: BLE001 — a bad file must not kill the stream
+                entries = []
+            entries = [e for e in entries if _matches_live(
+                e, level=level, keyword=keyword.lower(), course_id=course_id,
+                user_id=user_id, since=since)]
+            if entries:
+                yield _sse({"entries": entries}, "log")
+                idle = 0
+            else:
+                idle += 1
+                if idle % 30 == 0:
+                    yield ": keep-alive\n\n"
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(
+        gen(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.get("/api/courses/{cid}/runs")
+def course_runs(cid: str, request: Request):
+    """List archived/current run-log runs for one course."""
+    user = _user(request)
+    if not auth.can_view_course(user, cid):
+        raise HTTPException(403, "无权访问该课程")
+    d = course_dir(cid)
+    if (not (d / "runlog.jsonl").exists()
+            and not (d / "runs.json").exists()
+            and not any(d.glob("runlog*.jsonl"))):
+        return {"runs": [], "current": ""}
+    return {"runs": RUNLOG.list_runs(cid), "current": RUNLOG.current_run_id(cid)}
 
 
 @app.get("/api/courses/{cid}/runlog")
-def get_course_runlog(cid: str, request: Request, after: int = 0):
+def get_course_runlog(cid: str, request: Request, after: int = 0,
+                      run: str = ""):
     """Incremental per-course runlog: entries with seq > after, capped at 500."""
     user = _user(request)
     if not auth.can_view_course(user, cid):
         raise HTTPException(403, "无权访问该课程")
-    path = course_dir(cid) / "runlog.jsonl"
-    entries: list[dict[str, Any]] = []
-    if path.exists():
-        try:
-            for line in path.read_text(encoding="utf-8").splitlines():
-                try:
-                    e = json.loads(line)
-                except Exception:
-                    continue
-                if int(e.get("seq") or 0) <= after:
-                    continue
-                entries.append(e)
-        except OSError:
-            pass
-    entries.sort(key=lambda e: int(e.get("seq") or 0))
-    entries = entries[:500]
-    last_seq = int(entries[-1]["seq"]) if entries else after
-    return {"entries": entries, "last_seq": last_seq}
+    result = RUNLOG.read(cid, run or None, after=max(0, int(after)), limit=500)
+    return result
+
+
+@app.get("/api/courses/{cid}/runlog/stream")
+async def stream_course_runlog(cid: str, request: Request, after: int = 0,
+                               run: str = ""):
+    """SSE stream for one course's active run (no polling)."""
+    user = _user(request)
+    if not auth.can_view_course(user, cid):
+        raise HTTPException(403, "无权访问该课程")
+    if run and run not in ("current", "active"):
+        # Archives are static; send them once and finish.
+        result = RUNLOG.read(cid, run, after=max(0, int(after)), limit=1000)
+        return StreamingResponse(
+            iter([_sse(result, "log"), _sse({"run_id": result.get("run_id")}, "done")]),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    async def gen():
+        last = max(0, int(after))
+        idle = 0
+        while True:
+            if await request.is_disconnected():
+                return
+            try:
+                result = RUNLOG.read_new(cid, last, limit=200)
+            except Exception:  # noqa: BLE001 — stream must survive a bad line
+                result = {"entries": [], "last_seq": last}
+            entries = result.get("entries") or []
+            if entries:
+                last = int(result.get("last_seq") or last)
+                yield _sse(result, "log")
+                idle = 0
+            else:
+                idle += 1
+                if idle % 30 == 0:
+                    yield ": keep-alive\n\n"
+            status = read_json(course_dir(cid) / "status.json", {}) or {}
+            if (status.get("stage") in ("ready", "error", "cancelled")
+                    and not entries):
+                yield _sse({"run_id": result.get("run_id"),
+                            "stage": status.get("stage")}, "done")
+                return
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(
+        gen(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.get("/api/logs/course/{cid}")
-def logs_for_course(cid: str, request: Request, limit: int = 500):
-    """All log lines for one course: runlog (current run) + runtime/pipeline/
+def logs_for_course(cid: str, request: Request, limit: int = 500,
+                    run: str = "", include_global: bool = True):
+    """All log lines for one course: runlog (chosen run) + runtime/pipeline/
     action entries tagged with this course_id, merged and time-sorted."""
     user = _user(request)
     if not auth.can_view_course(user, cid):
         raise HTTPException(403, "无权访问该课程")
-    limit = max(1, min(limit, 1000))
+    limit = max(1, min(int(limit), 1000))
     merged: list[dict[str, Any]] = []
 
-    path = course_dir(cid) / "runlog.jsonl"
-    if path.exists():
-        try:
-            for line in path.read_text(encoding="utf-8").splitlines():
-                try:
-                    e = json.loads(line)
-                except Exception:
-                    continue
-                e["category"] = "runlog"
-                merged.append(e)
-        except OSError:
-            pass
+    run_result = RUNLOG.read(cid, run or None, after=0, limit=limit)
+    for entry in run_result.get("entries") or []:
+        entry["category"] = "runlog"
+        merged.append(entry)
 
-    for cat in ("runtime", "pipeline", "action"):
-        p = DATA_DIR / "logs" / f"{cat}.jsonl"
-        if not p.exists():
-            continue
-        try:
-            lines = p.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            continue
-        for line in lines:
-            try:
-                e = json.loads(line)
-            except Exception:
-                continue
-            if e.get("course_id") != cid:
-                continue
-            e["category"] = cat
-            merged.append(e)
+    if include_global:
+        for entry in logging_core.query_logs(
+                DATA_DIR, ["runtime", "pipeline", "action"],
+                course_id=cid, limit=limit):
+            merged.append(entry)
 
-    merged.sort(key=lambda e: (e.get("ts", ""), int(e.get("seq") or 0)))
-    return {"entries": merged[-limit:]}
+    merged.sort(key=lambda e: (str(e.get("ts", "")), int(e.get("seq") or 0)))
+    return {"entries": merged[-limit:],
+            "run_id": run_result.get("run_id"),
+            "runs": RUNLOG.list_runs(cid)}
 
 
 @app.get("/api/logs/{category}/download")
-def download_logs(category: str):
-    if category not in ("runtime", "pipeline", "action", "material"):
+def download_logs(category: str, index: int = 0):
+    if category not in logging_core.CATEGORIES:
         raise HTTPException(400, "无效的日志类别")
-    path = DATA_DIR / "logs" / f"{category}.jsonl"
+    files = logging_core.list_log_files(DATA_DIR, category)
+    match = next((f for f in files if int(f.get("index", -1)) == int(index)), None)
+    if not match:
+        raise HTTPException(404, "日志文件不存在")
+    path = DATA_DIR / "logs" / str(match["name"])
     if not path.exists():
         raise HTTPException(404, "日志文件不存在")
-    return FileResponse(path, media_type="application/octet-stream", filename=f"deepread-{category}.jsonl")
+    return FileResponse(path, media_type="application/octet-stream",
+                        filename=f"deepread-{match['name']}")
+
+
+@app.get("/api/logs/export")
+def export_logs(category: str = "all", include_archives: bool = True):
+    """Zip the selected category files (current + optional archives)."""
+    cats = _log_categories(category)
+    buf = io.BytesIO()
+    try:
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for cat in cats:
+                for meta in logging_core.list_log_files(DATA_DIR, cat):
+                    if not include_archives and not meta.get("current"):
+                        continue
+                    path = DATA_DIR / "logs" / str(meta["name"])
+                    if path.exists():
+                        zf.write(path, arcname=f"logs/{meta['name']}")
+    finally:
+        buf.seek(0)
+    return StreamingResponse(
+        buf, media_type="application/zip",
+        headers={"Content-Disposition":
+                 'attachment; filename="deepread-logs.zip"'})
+
+
+@app.get("/api/courses/{cid}/runlog/download")
+def download_course_runlog(cid: str, request: Request, run: str = ""):
+    user = _user(request)
+    if not auth.can_view_course(user, cid):
+        raise HTTPException(403, "无权访问该课程")
+    path, run_id = RUNLOG.path_for(cid, run or None)
+    if not path.exists():
+        raise HTTPException(404, "运行日志不存在")
+    return FileResponse(path, media_type="application/octet-stream",
+                        filename=f"deepread-runlog-{run_id or 'current'}.jsonl")
 
 
 # ---------------------------------------------------------------- API: course sharing
@@ -2461,14 +2631,11 @@ async def add_course_share(cid: str, request: Request):
         body = await request.json()
     except Exception:
         body = {}
-    username = (body.get("username") or "").strip()
     target = None
     if "user_id" in body:  # share dialog posts the selected user's id
         target = db.get_user(str(body["user_id"]))
         if not target:
             raise HTTPException(404, "没有这个用户")
-    elif username:
-        target = db.get_user_by_name(username)
     else:
         raise HTTPException(400, "请选择要共享的用户")
     if not target:
@@ -2480,7 +2647,7 @@ async def add_course_share(cid: str, request: Request):
         raise HTTPException(400, "该用户已被禁用")
     if target["id"] not in db.course_grantees(cid):  # idempotent: no dup, no log
         db.grant_course(cid, target["id"])
-        log_event("action", f"共享课程给用户「{username}」", course_id=cid)
+        _audit(request, "action", f"共享课程给用户「{username}」", course_id=cid)
     return {"ok": True, "grantees": _grantee_rows(cid)}
 
 
@@ -2494,8 +2661,8 @@ def remove_course_share(cid: str, uid: str, request: Request):
     if uid in db.course_grantees(cid):  # idempotent: revoking twice is fine
         db.revoke_course(cid, uid)
         target = db.get_user(uid)
-        log_event("action", f"撤销用户「{target['username'] if target else uid}」的课程共享",
-                  course_id=cid)
+        _audit(request, "action", f"撤销用户「{target['username'] if target else uid}」的课程共享",
+               course_id=cid)
     return {"ok": True}
 
 
@@ -2549,64 +2716,6 @@ def list_courses(request: Request):
             "shared_by": shared_by,
         })
     return items
-
-
-@app.post("/api/courses/upload")
-async def upload(request: Request, file: UploadFile = File(...)):
-    """Legacy direct-to-course upload (kept for compatibility).
-
-    Stores the file as a material, then creates a course from it.
-    """
-    user = _user(request)
-    if not auth.can_generate(user):
-        raise HTTPException(403, "管理员已关闭普通用户生成权限")
-    ext = Path(file.filename or "").suffix.lower()
-    if ext not in ALLOWED_EXT:
-        raise HTTPException(400, f"不支持的文件类型: {ext}")
-    mid = new_id()
-    mdir = material_dir(mid)
-    mdir.mkdir(parents=True)
-    dest = mdir / f"media{ext}"
-    try:
-        _copy_upload_limited(file.file, dest)
-    except Exception:
-        shutil.rmtree(mdir, ignore_errors=True)
-        raise
-    kind = "audio" if ext in {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"} else "video"
-    title = Path(file.filename or mid).stem
-    mat = {
-        "id": mid,
-        "title": title,
-        "filename": file.filename,
-        "media_path": str(dest),
-        "kind": kind,
-        "source_url": "",
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
-    write_json(mdir / "material.json", mat)
-    db.set_material_owner(mid, user["id"])
-    # create the course immediately (same as material_generate, without the API guards)
-    cid = new_course_id()
-    cdir = course_dir(cid)
-    cdir.mkdir(parents=True)
-    write_json(cdir / "meta.json", {
-        "id": cid,
-        "material_id": mid,
-        "title": title,
-        "filename": dest.name,
-        "kind": kind,
-        "media_path": str(dest),
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    })
-    write_json(cdir / "status.json", {"stage": "uploaded", "detail": "已上传，等待生成", "progress": 0})
-    db.grant_course(cid, user["id"])
-    if not auth.is_admin(user):
-        admin_user = db.get_user_by_name(auth.admin_username())
-        if admin_user:
-            db.grant_course(cid, admin_user["id"])
-    mat["course_id"] = cid
-    write_json(mdir / "material.json", mat)
-    return {"id": cid, "title": title, "kind": kind}
 
 
 @app.post("/api/courses/{cid}/generate")
@@ -2665,7 +2774,7 @@ async def generate(cid: str, request: Request):
         threading.Thread(target=run_pipeline, args=(cid,),
                          kwargs={"channels": channels, "timeout_sec": tmo},
                          daemon=True).start()
-        log_event("action", f"重新生成课程（通道: {', '.join(sorted(channels))}）", course_id=cid)
+        _audit(request, "action", f"重新生成课程（通道: {', '.join(sorted(channels))}）", course_id=cid)
     return {"ok": True}
 
 
@@ -2679,14 +2788,14 @@ def cancel(cid: str, request: Request):
     job = JOBS.get(cid)
     if job:
         job.cancelled = True
-        log_event("action", "取消课程生成", course_id=cid)
+        _audit(request, "action", "取消课程生成", course_id=cid)
     else:
         # no in-memory job (e.g. after a container restart): persist a cancelled
         # marker so the running pipeline halts at its next stage write
         status = read_json(course_dir(cid) / "status.json", {}) or {}
         if status.get("stage") in ("transcribing", "subtitles", "ocr", "channels", "aligning", "generating"):
             set_stage(cid, "cancelled", "任务已取消")
-            log_event("action", "取消课程生成（磁盘标记）", course_id=cid)
+            _audit(request, "action", "取消课程生成（磁盘标记）", course_id=cid)
     return {"ok": True}
 
 
@@ -2722,7 +2831,7 @@ async def course_rename(cid: str, request: Request):
             mat["title"] = title
             mat["course_id"] = cid
             write_json(mdir / "material.json", mat)
-    log_event("action", f"重命名课程：「{old_title}」→「{title}」", course_id=cid)
+    _audit(request, "action", f"重命名课程：「{old_title}」→「{title}」", course_id=cid)
     return {"ok": True, "title": title}
 
 
@@ -2773,12 +2882,8 @@ def delete_course(cid: str, request: Request):
         if mat is not None and mat.get("course_id") == cid:
             mat["course_id"] = ""
             write_json(mat_path, mat)
-    # legacy courses (no material): the media file in MEDIA_DIR belongs to no one now — remove it
-    if not mid:
-        for f in MEDIA_DIR.glob(f"{cid}.*"):
-            f.unlink(missing_ok=True)
     db.delete_course_grants(cid)
-    log_event("action", f"删除课程「{meta.get('title', cid)}」", course_id=cid)
+    _audit(request, "action", f"删除课程「{meta.get('title', cid)}」", course_id=cid)
     return {"ok": True}
 
 
@@ -2846,7 +2951,7 @@ async def delete_sentence(cid: str, sid: str, request: Request):
                 "deleted_by": user["username"],
             })
             write_json(_deleted_path(cid), {"items": items})
-    log_event("action", f"删除句子 #{sid}", course_id=cid)
+    _audit(request, "action", f"删除句子 #{sid}", course_id=cid)
     return {"ok": True, "deleted_sentences": items}
 
 
@@ -2860,7 +2965,7 @@ def restore_sentence(cid: str, sid: str, request: Request):
     with _DELETED_LOCK:
         items = [x for x in _load_deleted(cid) if str(x.get("id")) != str(sid)]
         write_json(_deleted_path(cid), {"items": items})
-    log_event("action", f"恢复句子 #{sid}", course_id=cid)
+    _audit(request, "action", f"恢复句子 #{sid}", course_id=cid)
     return {"ok": True, "deleted_sentences": items}
 
 
@@ -2873,7 +2978,7 @@ def restore_all_sentences(cid: str, request: Request):
         raise HTTPException(404, "课程不存在")
     with _DELETED_LOCK:
         write_json(_deleted_path(cid), {"items": []})
-    log_event("action", "恢复全部已删除句子", course_id=cid)
+    _audit(request, "action", "恢复全部已删除句子", course_id=cid)
     return {"ok": True, "deleted_sentences": []}
 
 
@@ -2885,9 +2990,7 @@ def _progress_path(cid: str, uid: str) -> Path:
 
 
 # The client always POSTs the full progress snapshot (read/cards/percent), so
-# writes keep last-wins semantics — the lock only serializes them so a slow
-# write can never interleave with a read-modify-write cycle (e.g. the
-# bootstrap-admin legacy migration in _load_progress).
+# writes keep last-wins semantics — the lock only serializes them.
 _PROGRESS_LOCKS: dict[tuple[str, str], threading.Lock] = {}
 _PROGRESS_LOCKS_GUARD = threading.Lock()
 
@@ -2903,14 +3006,7 @@ def _progress_lock(cid: str, uid: str) -> threading.Lock:
 
 def _load_progress(cid: str, uid: str) -> dict[str, Any]:
     with _progress_lock(cid, uid):
-        prog = read_json(_progress_path(cid, uid), {}) or {}
-        if not prog and _BOOTSTRAP_ADMIN and uid == _BOOTSTRAP_ADMIN["id"]:
-            legacy = course_dir(cid) / "progress.json"
-            if legacy.exists():
-                prog = read_json(legacy, {}) or {}
-                if prog:
-                    write_json(_progress_path(cid, uid), prog)
-    return prog
+        return read_json(_progress_path(cid, uid), {}) or {}
 
 
 @app.get("/api/courses/{cid}/progress")

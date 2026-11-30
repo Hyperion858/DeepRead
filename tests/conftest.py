@@ -74,6 +74,7 @@ def app_api(tmp_path, monkeypatch):
     with _import_server_isolated() as server:
         monkeypatch.setattr(server, "CONFIG_PATH", tmp_path / "config.json")
         monkeypatch.setattr(server, "DATA_DIR", tmp_path)
+        server.logging_core.configure(tmp_path)
         server.health_mod.configure(tmp_path / "model_health.json")
         db.init_db()          # idempotent; covers a server already in sys.modules
         if db.get_user_by_name(ADMIN_NAME) is None:

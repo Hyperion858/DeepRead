@@ -3,8 +3,7 @@
 * GET /api/users exposes id/username/disabled to any logged-in user so the
   course share dialog can tick users instead of typing a username blind.
   It must not leak roles/hashes/settings.
-* POST /api/courses/{cid}/shares accepts either {"username": ...} (legacy
-  input dialog) or {"user_id": ...} (the new picker).
+* POST /api/courses/{cid}/shares takes {"user_id": ...} from the picker.
 """
 from __future__ import annotations
 
@@ -60,16 +59,6 @@ def test_share_by_user_id(env):
 
     assert resp.status_code == 200, resp.text
     assert any(g["user_id"] == uid for g in resp.json()["grantees"])
-
-
-def test_share_by_username_still_works(env):
-    client, _server, _cdir = env
-    _mk_user(client, "picker_carol")
-
-    resp = client.post(f"/api/courses/{CID}/shares", json={"username": "picker_carol"})
-
-    assert resp.status_code == 200, resp.text
-    assert any(g["username"] == "picker_carol" for g in resp.json()["grantees"])
 
 
 def test_share_unknown_user_id_404(env):

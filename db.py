@@ -58,12 +58,6 @@ def init_db() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with connect() as conn:
         conn.executescript(SCHEMA)
-        # one-time cleanup: display_name was removed from the schema; older
-        # databases still carry the column. Drop it in place (SQLite 3.35+),
-        # no data migration needed — the value was never used for auth.
-        cols = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
-        if "display_name" in cols:
-            conn.execute("ALTER TABLE users DROP COLUMN display_name")
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (key, value))
         conn.commit()
@@ -255,23 +249,6 @@ def all_settings() -> dict[str, str]:
 def grant_all_users(course_id: str) -> None:
     for u in list_users():
         grant_course(course_id, u["id"])
-
-
-def migrate_legacy_owners(admin_id: str) -> None:
-    """One-time: existing materials/courses on disk belong to the bootstrap admin."""
-    if get_setting("legacy_owners_migrated") == "1":
-        return
-    materials_root = DB_PATH.parent / "materials"
-    courses_root = DB_PATH.parent / "courses"
-    if materials_root.exists():
-        for mdir in materials_root.iterdir():
-            if mdir.is_dir():
-                set_material_owner(mdir.name, admin_id)
-    if courses_root.exists():
-        for cdir in courses_root.iterdir():
-            if cdir.is_dir():
-                grant_course(cdir.name, admin_id)
-    set_setting("legacy_owners_migrated", "1")
 
 
 def export_for_backup() -> dict[str, Any]:

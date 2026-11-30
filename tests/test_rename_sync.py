@@ -3,8 +3,7 @@
 The material library, course cards and the admin course-assignment table all
 read their titles from course ``meta.json`` (materials additionally keep their
 own ``material.json`` title). Renaming in either place therefore has to write
-both files, and a legacy material whose ``course_id`` was never written back
-still has to find its course through ``meta.material_id``.
+both files.
 """
 from __future__ import annotations
 
@@ -34,9 +33,9 @@ def env(app_api, tmp_path, monkeypatch):
         "id": CID, "material_id": MID, "title": "旧名字", "channels": [],
     })
     _write_json(cdir / "status.json", {"stage": "ready", "detail": "", "progress": 1})
-    # legacy shape: material -> course back-link is missing on purpose
     _write_json(mdir / "material.json", {
         "id": MID, "title": "旧名字", "kind": "video", "status": "ready",
+        "course_id": CID,
     })
     return client, server, cdir, mdir
 
@@ -50,7 +49,7 @@ def test_material_rename_syncs_course_and_admin_list(env):
     assert json.loads((mdir / "material.json").read_text(encoding="utf-8"))["title"] == "新名字"
     meta = json.loads((cdir / "meta.json").read_text(encoding="utf-8"))
     assert meta["title"] == "新名字"
-    # the scan-repaired back-link makes later renames O(1)
+    # the back-link is preserved for later renames
     assert json.loads((mdir / "material.json").read_text(encoding="utf-8"))["course_id"] == CID
     # course library (and the admin grant table, which reads the same feed)
     courses = client.get("/api/courses").json()

@@ -41,8 +41,23 @@ services:
 所有数据都在 `./data` 目录（volume 挂载）：
 
 - `config.json` — API 配置（含 key，注意备份）
-- `media/` — 上传的原始素材
-- `courses/<id>/` — 转写、精讲 JSON 与学习进度
+- `deepread.db` — 用户、会话、素材归属与课程授权
+- `materials/<id>/` — 素材元数据、原始媒体、内嵌字幕
+- `courses/<id>/` — 课程 JSON、`progress_<user>.json`、`calibration_<user>.json`
+  - `runlog.jsonl` — 当前这轮生成的运行日志
+  - `runlog-<run_id>.jsonl` / `runs.json` — 历史运行日志与索引
+- `logs/{runtime,pipeline,action,material}.jsonl` — 运行 / 审计日志（自动按大小轮转）
+
+日志保留量可用环境变量调整：`DEEPREAD_LOG_MAX_BYTES`（单文件字节数，默认 5MB）、
+`DEEPREAD_LOG_KEEP`（归档份数，默认 5）、`DEEPREAD_RUNLOG_KEEP`（每门课程保留的运行轮数，默认 20）。
+设置 `DEEPREAD_LOG_CONSOLE=1` 可同时把日志输出到容器 stdout。
+
+管理员的「日志」页分为两个视图：
+
+- **审计日志**：登录、用户/权限、素材、课程操作，记录操作者、IP 与 request_id；
+- **运行日志**：课程生成阶段、通道结果、慢请求与未捕获异常。
+
+两个视图都支持 SSE 实时推送、关键字/用户/课程/级别过滤、游标分页、ZIP 导出和真正的服务端清空。
 
 ## 本地开发
 

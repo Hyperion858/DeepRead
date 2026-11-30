@@ -14,11 +14,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-COURSE_FILES = ("meta.json", "source.json", "lesson.json", "progress.json",
-                "calibration.json", "embedded.srt", "deleted_sentences.json")
+COURSE_FILES = ("meta.json", "source.json", "lesson.json",
+                "embedded.srt", "deleted_sentences.json")
+COURSE_GLOB_FILES = ("progress_*.json", "calibration_*.json")
 MATERIAL_FILES = ("material.json", "embedded.srt")
-
-MEDIA_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
 
 STALE_PART_SECONDS = 6 * 3600
 
@@ -56,7 +55,6 @@ def create_backup(data_dir: Path, backups_dir: Path, note: str = "",
     # same-second backups from clobbering each other's part file.
     part = out.with_name(f"{out.name}.{uuid.uuid4().hex[:8]}.part")
     media_manifest = []
-    archived_media: set[str] = set()  # dedupe: same media file only archived once
     zf = zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED)
     try:
         config = data_dir / "config.json"
@@ -76,6 +74,9 @@ def create_backup(data_dir: Path, backups_dir: Path, note: str = "",
                 f = cdir / name
                 if f.exists():
                     zf.write(f, f"courses/{cdir.name}/{name}")
+            for pattern in COURSE_GLOB_FILES:
+                for f in cdir.glob(pattern):
+                    zf.write(f, f"courses/{cdir.name}/{f.name}")
         # materials (raw media library)
         materials_root = data_dir / "materials"
         if materials_root.exists():
@@ -100,30 +101,9 @@ def create_backup(data_dir: Path, backups_dir: Path, note: str = "",
                             "in_archive": bool(include_media and mp.exists()),
                         })
                         if include_media and mp.exists():
-                            zf.write(mp, f"media/{mp.name}")
-                            archived_media.add(mp.name)
+                            zf.write(mp, f"media/{mdir.name}/{mp.name}")
                     except Exception:
                         pass
-        # legacy media dir — only files NOT already archived via a material
-        # (migrated materials keep media_path pointing into data/media)
-        media_dir = data_dir / "media"
-        if media_dir.exists():
-            for mp in sorted(media_dir.iterdir()):
-                if mp.suffix.lower() not in MEDIA_EXTS:
-                    continue
-                dup = mp.name in archived_media
-                media_manifest.append({
-                    "kind": "legacy_media",
-                    "id": mp.stem,
-                    "title": "",
-                    "media_file": mp.name,
-                    "media_size": mp.stat().st_size,
-                    "in_archive": bool(include_media) and not dup,
-                    "duplicate_of_material": dup,
-                })
-                if include_media and not dup:
-                    zf.write(mp, f"media/{mp.name}")
-                    archived_media.add(mp.name)
         zf.writestr("media_manifest.json", json.dumps(media_manifest, ensure_ascii=False, indent=2))
         info = {
             "created_at": datetime.now().astimezone().isoformat(),
@@ -198,9 +178,11 @@ def list_backups(backups_dir: Path) -> list[dict[str, Any]]:
 
 
 def restore_backup(data_dir: Path, archive: Path) -> dict[str, Any]:
-    """Restore config + course JSONs from archive. Media files are NOT restored
-    (they aren't in the archive); courses come back with status 'ready' but the
-    player needs the media re-uploaded into data/media with the same filename."""
+    """Restore config, users, course/material JSON and archived media.
+
+    Media entries are written back into ``materials/<mid>/`` and the
+    material's ``media_path`` is updated; a missing file is reported in
+    ``missing_media`` so the UI can ask for a re-upload."""
     result = {"courses": 0, "config": False, "missing_media": []}
     with zipfile.ZipFile(archive) as zf:
         names = zf.namelist()
@@ -208,8 +190,7 @@ def restore_backup(data_dir: Path, archive: Path) -> dict[str, Any]:
             raise ValueError("不是有效的 DeepRead 备份文件")
         # security: reject path traversal / absolute paths before any write
         _NAME_RE = re.compile(r"^(config\.json|backup_info\.json|media_manifest\.json|deepread_users\.json|"
-                              r"(courses|materials|media)/[A-Za-z0-9_-]+/[\w.-]+|"
-                              r"media/[\w.-]+)$")
+                              r"(courses|materials|media)/[A-Za-z0-9_-]+/[\w.-]+)$")
         for n in names:
             if n.endswith("/") or ".." in n or n.startswith("/") or "\\" in n or not _NAME_RE.match(n):
                 raise ValueError(f"备份包含非法路径: {n[:80]}")
@@ -239,6 +220,11 @@ def restore_backup(data_dir: Path, archive: Path) -> dict[str, Any]:
                 arc = f"courses/{cid}/{name}"
                 if arc in names:
                     (cdir / name).write_bytes(zf.read(arc))
+            prefix = f"courses/{cid}/"
+            for arc in names:
+                fname = arc[len(prefix):] if arc.startswith(prefix) else ""
+                if fname.startswith(("progress_", "calibration_")) and fname.endswith(".json"):
+                    (cdir / fname).write_bytes(zf.read(arc))
             result["courses"] += 1
         # materials
         material_dirs = set()
@@ -254,28 +240,30 @@ def restore_backup(data_dir: Path, archive: Path) -> dict[str, Any]:
                     (mdir / name).write_bytes(zf.read(arc))
         result["materials"] = len(material_dirs)
         # media files (present when the archive was created with media included)
-        media_files = [n for n in names if n.startswith("media/") and len(n) > len("media/")]
-        restored_names = set()
-        for mf in media_files:
-            fname = Path(mf).name
-            dest = data_dir / "media" / fname
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dest.with_suffix(dest.suffix + ".tmp")
-            tmp.write_bytes(zf.read(mf))
-            tmp.replace(dest)
-            restored_names.add(fname)
-            result["media_restored"] = result.get("media_restored", 0) + 1
-        # re-link restored media into material dirs by filename
+        media_by_material: dict[str, list[str]] = {}
+        for n in names:
+            if n.startswith("media/") and n.count("/") == 2:
+                media_by_material.setdefault(n.split("/")[1], []).append(n)
         for mid in material_dirs:
-            mat_path = data_dir / "materials" / mid / "material.json"
+            mdir = data_dir / "materials" / mid
+            for arc in media_by_material.get(mid, []):
+                filename = Path(arc).name
+                dest = mdir / filename
+                tmp = dest.with_suffix(dest.suffix + ".tmp")
+                tmp.write_bytes(zf.read(arc))
+                tmp.replace(dest)
+                result["media_restored"] = result.get("media_restored", 0) + 1
+            mat_path = mdir / "material.json"
             if not mat_path.exists():
                 continue
             try:
                 mat = json.loads(mat_path.read_text(encoding="utf-8"))
                 expected = Path(mat.get("media_path", "")).name
-                if expected in restored_names:
-                    mat["media_path"] = str(data_dir / "media" / expected)
-                    mat_path.write_text(json.dumps(mat, ensure_ascii=False, indent=2), encoding="utf-8")
+                candidate = mdir / expected
+                if expected and candidate.exists():
+                    mat["media_path"] = str(candidate)
+                    mat_path.write_text(json.dumps(mat, ensure_ascii=False, indent=2),
+                                        encoding="utf-8")
             except Exception:
                 pass
         # check media presence for every course + material
@@ -312,7 +300,11 @@ def attach_media(cid: str, data_dir: Path, media_file: Path) -> dict[str, Any]:
         expected = Path(info.get("media_path", "")).name
         if media_file.name != expected:
             return {"ok": False, "detail": f"文件名不匹配：需要 {expected}"}
-        dest = data_dir / "media" / media_file.name
+        if kind == "course" and info.get("material_id"):
+            dest_dir = data_dir / "materials" / str(info["material_id"])
+        else:
+            dest_dir = data_dir / rel / cid
+        dest = dest_dir / media_file.name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(media_file, dest)
         info["media_path"] = str(dest)

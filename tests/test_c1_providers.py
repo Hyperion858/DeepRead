@@ -250,37 +250,6 @@ def test_engine_pool_roundtrip_via_config_api(app_api):
     assert cfg["asr_models"] == ["16k_zh"]
 
 
-def test_legacy_engine_field_migrates_to_pool(app_api, tmp_path):
-    """A config.json written by the old code (provider carries `engine`)
-    migrates once on load: engine -> global_models[pid] + asr_models seed."""
-    import json
-
-    _, server = app_api
-    old_cfg = {
-        "providers": [{
-            "id": "tc1", "name": "腾讯云", "kind": "tencent",
-            "secret_id": "AKIDfake", "secret_key": "fakesecret",
-            "region": "ap-shanghai", "engine": "16k_zh",
-        }],
-        "asr_provider": "tc1", "asr_mode": "segmented",
-    }
-    cfg_path = tmp_path / "config.json"
-    cfg_path.write_text(json.dumps(old_cfg), encoding="utf-8")
-    import pytest
-    mp = pytest.MonkeyPatch()
-    mp.setattr(server, "CONFIG_PATH", cfg_path)
-    try:
-        cfg = server.load_config()
-    finally:
-        mp.undo()
-    assert cfg["global_models"]["tc1"] == ["16k_zh"]
-    assert cfg["asr_models"] == ["16k_zh"]
-    assert cfg["asr_model"] == "16k_zh"
-    prov = next(p for p in cfg["providers"] if p["id"] == "tc1")
-    assert "engine" not in prov
-    # persisted, so the migration runs exactly once
-    on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
-    assert "engine" not in next(p for p in on_disk["providers"] if p["id"] == "tc1")
 
 
 
