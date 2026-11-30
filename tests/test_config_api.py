@@ -295,3 +295,58 @@ def test_asr_mode_is_not_a_default_any_more(app_api):
     assert _stored(server).get("asr_mode", "") == ""
     client.put("/api/config", json={"asr_mode": "segmented"})
     assert _stored(server)["asr_mode"] == "segmented"
+
+
+def test_fetching_models_only_updates_the_catalog(app_api, monkeypatch):
+    """Fetching is browsing: it must never auto-add models to the pool.
+
+    The fetched list is persisted per provider so the dropdown survives a
+    reload, and a re-fetch replaces it wholesale. global_models stays exactly
+    what the user ticked.
+    """
+    import httpx
+
+    client, server = app_api
+    _seed_providers(client, OPENAI)
+    client.put("/api/config", json={"global_models": {"op1": ["hand-picked"]}})
+
+    payloads = [["a", "b"], ["c"]]
+
+    class _Resp:
+        status_code = 200
+        text = ""
+
+        def __init__(self, ids):
+            self.ids = ids
+
+        def json(self):
+            return {"data": [{"id": i} for i in self.ids]}
+
+    class _Client:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, *a, **kw):
+            return _Resp(payloads.pop(0))
+
+    monkeypatch.setattr(httpx, "AsyncClient", _Client)
+
+    resp = client.get("/api/config/models?provider_id=op1")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["models"] == ["a", "b"]
+    cfg = server.load_config()
+    assert cfg["global_models"]["op1"] == ["hand-picked"]
+    assert cfg["model_catalog"]["op1"] == ["a", "b"]
+
+    # re-fetch overwrites the catalog, still leaving the pool alone
+    resp = client.get("/api/config/models?provider_id=op1")
+    assert resp.status_code == 200, resp.text
+    cfg = server.load_config()
+    assert cfg["model_catalog"]["op1"] == ["c"]
+    assert cfg["global_models"]["op1"] == ["hand-picked"]

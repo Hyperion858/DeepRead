@@ -2314,11 +2314,19 @@ function renderSettings() {
     }[kind] || "配置连接信息与该提供商可用的模型";
     titleEl.textContent = p.name || `API ${i + 1}`;
     subEl.textContent = kindDesc;
+    // Switching provider reloads that provider's persisted catalog into the
+    // dropdown; the checked list above stays the user's curated pool.
+    if (poolProvider !== pid) {
+      poolProvider = pid;
+      poolBrowse = [...((cfgCache?.model_catalog || {})[pid] || [])];
+      poolCaps = { ...(cfgCache?.model_caps || {}) };
+      poolFetched = poolBrowse.length > 0;
+    }
     const pool = globalPool[pid] || [];
     // capability lookup: freshly fetched list first, then the tags the server
     // sends with the config (so labels survive a page reload)
     const capFor = (m) => poolCaps[m] || (cfgCache?.model_caps || {})[m] || null;
-    const modelRows = (poolBrowse.length || pool.length) ? pool.map((m) => {
+    const modelRows = pool.length ? pool.map((m) => {
       const bad = healthFor(pid, m);
       const cap = capFor(m);
       const chip = cap && cap.kind !== "chat"
@@ -2331,7 +2339,7 @@ function renderSettings() {
           <button class="mp-test" data-mtest="${esc(m)}" title="发一次真实请求测试这个模型">测试</button>
           <button class="mp-del" data-uncheck="${esc(m)}" title="移除">✕</button>
         </div>`;
-    }).join("") : `<div class="mp-empty">还没有获取模型 — 保存提供商后点「↻ 获取模型」拉取列表，或手动添加</div>`;
+    }).join("") : `<div class="mp-empty">还没有选择模型 — 从下方列表选择后点「＋ 添加」，或手动添加</div>`;
     const searchPh = poolFetched ? `搜索模型（${poolBrowse.length} 个）` : "直接输入模型名添加，或点「↻ 获取模型」拉取列表";
     // always rendered: typing before the first fetch must still show the
     // "no match — fetch the list first" hint instead of nothing at all
@@ -2581,8 +2589,9 @@ function renderSettings() {
           poolBrowse = res.models || [];
           poolCaps = res.caps || {};
           poolFetched = true;
-          logLine("ok", `✓ 获取到 ${poolBrowse.length} 个模型`);
-          toast(`获取到 ${poolBrowse.length} 个模型`);
+          poolProvider = pid;
+          logLine("ok", `✓ 获取到 ${poolBrowse.length} 个模型（仅更新列表，未自动添加）`);
+          toast(`获取到 ${poolBrowse.length} 个模型，请从列表中选择添加`);
         } catch (err) {
           logLine("fail", "✗ 获取失败: " + err.message);
           toast("获取失败: " + err.message);
@@ -2749,6 +2758,7 @@ function renderSettings() {
   let poolBrowse = [];              // models fetched for the selected provider
   let poolCaps = {};                // model id -> {kind, label, testable}
   let poolFetched = false;          // has 获取模型 run this session
+  let poolProvider = null;          // which provider poolBrowse belongs to
 
   function healthKey(pid, model) { return `${pid || ""}||${model || ""}`; }
 
@@ -2760,14 +2770,13 @@ function renderSettings() {
     if (modelCache[providerId]) return modelCache[providerId];
     const res = await api(`/api/config/models?provider_id=${encodeURIComponent(providerId)}`);
     modelCache[providerId] = res;
-    // T37: the server persisted the fetched list — mirror it into the working
-    // pool so later saves don't overwrite it with a stale copy
-    const saved = res.saved_models || res.models;
-    if (Array.isArray(saved) && saved.length) {
-      globalPool[providerId] = [...saved];
-      if (cfgCache) {
-        cfgCache.global_models = { ...(cfgCache.global_models || {}), [providerId]: [...saved] };
-      }
+    // the server persisted the fetched catalog; mirror it for this page only.
+    // global_models (the checked pool) is deliberately NOT touched — fetching
+    // shows what exists, the user decides what to add.
+    if (cfgCache && Array.isArray(res.catalog)) {
+      cfgCache.model_catalog = {
+        ...(cfgCache.model_catalog || {}), [providerId]: [...res.catalog],
+      };
     }
     return res;
   }

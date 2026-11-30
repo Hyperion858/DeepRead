@@ -513,6 +513,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # global model pool: {provider_id: [models]} — which models of which
     # provider are available at all; the per-role lists pick from this pool
     "global_models": {},
+    # last fetched provider catalog: {provider_id: [models]}. Browsing only —
+    # a fetch replaces this list but never touches global_models, so the user
+    # decides which entries to add.
+    "model_catalog": {},
     # pipeline tuning
     "ocr_workers": 8,             # concurrent OCR frame recognitions (API-bound; 8 saves ~2 min vs 6)
     "ocr_interval": 1.0,          # silent-stretch sweep interval in seconds
@@ -1539,6 +1543,7 @@ async def put_config(request: Request):
             raise HTTPException(400, "抽帧解码线程数必须是 1-8 的整数")
     for k in ("asr_provider", "chat_provider", "vision_provider", "asr_model", "chat_model", "vision_model",
               "chat_models", "asr_models", "vision_models", "global_models",
+              "model_catalog",
               "asr_mode", "public_base_url",
               "ocr_workers", "ocr_interval", "asr_workers", "translate_workers",
               "ocr_scene_threshold", "ocr_max_frames", "ocr_min_change_gap",
@@ -1619,19 +1624,18 @@ async def list_models(request: Request, provider_id: str = ""):
     if not isinstance(data, list):
         raise HTTPException(502, "返回内容不是 OpenAI 兼容的模型列表: " + (r.text or "")[:200])
     ids = [m.get("id") for m in data if isinstance(m, dict) and m.get("id")]
-    # T37: persist the fetched model list per provider so the dropdowns work
-    # after restart / offline. Fresh list replaces the previously fetched one
-    # but custom hand-typed models (absent from the provider list) survive.
-    pool = dict(cfg.get("global_models") or {})
-    prev = pool.get(pid) or []
-    merged = list(dict.fromkeys(list(ids) + [m for m in prev if m not in ids]))
-    pool[pid] = merged
-    cfg["global_models"] = pool
+    # Persist the fetched catalog for the dropdown (works after restart /
+    # offline) and replace the previous catalog wholesale. This is browsing
+    # data only: the curated global_models pool is untouched — fetching must
+    # not quietly "add" anything; the user ticks what they want.
+    catalog = dict(cfg.get("model_catalog") or {})
+    catalog[pid] = ids
+    cfg["model_catalog"] = catalog
     save_config(cfg)
-    _audit(request, "action", "获取模型列表并保存", detail=f"provider={pid} models={len(merged)}")
+    _audit(request, "action", "获取模型列表", detail=f"provider={pid} models={len(ids)}")
     # tag each model with what it can do so the UI can show a capability chip
     from pipeline.model_kind import classify_many
-    return {"models": ids, "caps": classify_many(ids), "saved_models": merged}
+    return {"models": ids, "caps": classify_many(ids), "catalog": ids}
 
 
 
