@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 COURSE_FILES = ("meta.json", "source.json", "lesson.json", "progress.json",
-                "calibration.json", "embedded.srt")
+                "calibration.json", "embedded.srt", "deleted_sentences.json")
 MATERIAL_FILES = ("material.json", "embedded.srt")
 
 MEDIA_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
