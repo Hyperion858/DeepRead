@@ -1,9 +1,8 @@
 """Subtitle track for the material player.
 
 `/api/materials/{mid}/subtitles.vtt` powers the <track> inside the material
-player dialog. It prefers downloaded CC sidecars (English timing + Chinese
-translation) and falls back to the linked course's lesson timeline, so an
-already-generated course still shows captions while the raw material plays.
+player dialog. It serves the downloaded CC sidecars only — a material without
+a native track gets no captions, even when a linked course has a lesson.
 """
 from __future__ import annotations
 
@@ -40,7 +39,7 @@ def _write_sidecars(mdir):
         encoding="utf-8")
 
 
-def test_material_vtt_prefers_cc_sidecars(app_api, tmp_path, monkeypatch):
+def test_material_vtt_uses_the_cc_sidecars(app_api, tmp_path, monkeypatch):
     client, server = app_api
     mid, mdir = _write_material(server, tmp_path, monkeypatch)
     _write_sidecars(mdir)
@@ -54,7 +53,8 @@ def test_material_vtt_prefers_cc_sidecars(app_api, tmp_path, monkeypatch):
     assert "Hello there.\n你好，你今天怎么样？" in body
 
 
-def test_material_vtt_falls_back_to_the_course_lesson(app_api, tmp_path, monkeypatch):
+def test_material_vtt_ignores_the_course_lesson(app_api, tmp_path, monkeypatch):
+    """Native track only — a generated course must not leak captions in."""
     client, server = app_api
     cid = "crs0001"
     mid, _ = _write_material(server, tmp_path, monkeypatch, course_id=cid)
@@ -63,17 +63,14 @@ def test_material_vtt_falls_back_to_the_course_lesson(app_api, tmp_path, monkeyp
     (cdir / "lesson.json").write_text(json.dumps({
         "sentences": [
             {"start": 5.0, "end": 7.2, "text": "Good morning.", "translation": "早上好。"},
-            {"start": 7.5, "end": 9.0, "text": "", "translation": ""},   # skipped
         ],
     }), encoding="utf-8")
 
     resp = client.get(f"/api/materials/{mid}/subtitles.vtt")
-    assert resp.status_code == 200, resp.text
-    assert "00:00:05.000 --> 00:00:07.200" in resp.text
-    assert "Good morning.\n早上好。" in resp.text
+    assert resp.status_code == 404
 
 
-def test_material_vtt_404_without_any_source(app_api, tmp_path, monkeypatch):
+def test_material_vtt_404_without_sidecars(app_api, tmp_path, monkeypatch):
     client, server = app_api
     mid, _ = _write_material(server, tmp_path, monkeypatch)
     resp = client.get(f"/api/materials/{mid}/subtitles.vtt")

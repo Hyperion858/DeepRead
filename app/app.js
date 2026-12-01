@@ -469,8 +469,8 @@ async function refreshMaterials() {
         <td>${fmtCNTime(m.created_at)}</td>
         <td><span class="mat-platform${platform.upload ? " muted" : ""}">${platform.label}</span></td>
         <td>${m.source_url ? `<a href="${esc(m.source_url)}" target="_blank" rel="noopener" style="color:var(--accent)">链接</a>` : "上传"}</td>
-        <td class="mat-sub-cell">${(m.subtitle_count || m.course_id)
-          ? `<a href="#" class="mat-subs" data-viewsubs="${esc(m.id)}" title="查看字幕文本${m.subtitle_count ? `（${m.subtitle_count} 个平台字幕文件）` : "（来自已生成课程）"}">查看字幕${m.subtitle_count ? `（${m.subtitle_count}）` : ""}</a>`
+        <td class="mat-sub-cell">${m.subtitle_count
+          ? `<a href="#" class="mat-subs" data-viewsubs="${esc(m.id)}" title="查看已下载的 ${m.subtitle_count} 个原生字幕文件">查看字幕（${m.subtitle_count}）</a>`
           : `<span style="color:var(--ink-3)">无</span>`}</td>
         <td>${busy ? '<span class="spinner"></span> ' : ""}<span class="${flagged ? "flag-uncertain" : ""}" title="${esc(statusNote)}">${statusLabel}${statusNote ? " · " + esc(statusNote.slice(0, 60)) : ""}</span></td>
         <td class="mat-act-cell"><div class="arow">
@@ -2046,10 +2046,9 @@ function openShareDialog(cid, title) {
 /* ---------------- material video player dialog ---------------- */
 function openMaterialPlayer(mid) {
   document.querySelectorAll(".cal-overlay").forEach((el) => el.remove());
-  // captions exist when CC sidecars were downloaded, or when the linked course
-  // already has a lesson timeline to borrow (see /api/materials/{mid}/subtitles.vtt)
+  // native track only: no downloaded CC sidecars means no captions at all
   const mat = (state.materials || []).find((x) => x.id === mid) || {};
-  const hasSubs = Boolean(mat.subtitle_count) || Boolean(mat.course_id);
+  const hasSubs = Boolean(mat.subtitle_count);
   const subSrc = `/api/materials/${encodeURIComponent(mid)}/subtitles.vtt`;
   const overlay = document.createElement("div");
   overlay.className = "cal-overlay";
@@ -2713,9 +2712,10 @@ function renderSettings() {
             const cap = capFor(m);
             const chip = cap
               ? `<span class="cap-chip cap-${esc(cap.kind)}">${esc(cap.label)}</span>` : "";
+            const main = `<span class="mp-combo-main"><span class="mp-label">${esc(m)}</span>${chip}</span>`;
             return already
-              ? `<div class="mp-combo-item picked">${esc(m)}${chip}<span class="mp-combo-tag">已添加</span></div>`
-              : `<div class="mp-combo-item" data-pick="${esc(m)}">${esc(m)}${chip}</div>`;
+              ? `<div class="mp-combo-item picked">${main}<span class="mp-combo-tag">已添加</span></div>`
+              : `<div class="mp-combo-item" data-pick="${esc(m)}">${main}</div>`;
           }).join("")
         : `<div class="mp-combo-none">无匹配模型${poolBrowse.length ? "" : "（先点「↻ 获取模型」拉取列表）"}</div>`;
       comboListEl.hidden = false;
@@ -3405,9 +3405,10 @@ function renderTranscribeSettings() {
               const warn = isJunkForRole(m)
                 ? `<span class="mp-combo-tag" style="color:#b45309">可能不适用</span>`
                 : "";
+              const main = `<span class="mp-combo-main"><span class="mp-label">${esc(m)}</span>${capChip(m)}${warn}</span>`;
               return already
-                ? `<div class="mp-combo-item picked">${esc(m)}${capChip(m)}${warn}<span class="mp-combo-tag">已添加</span></div>`
-                : `<div class="mp-combo-item" data-pick="${esc(m)}">${esc(m)}${capChip(m)}${warn}</div>`;
+                ? `<div class="mp-combo-item picked">${main}<span class="mp-combo-tag">已添加</span></div>`
+                : `<div class="mp-combo-item" data-pick="${esc(m)}">${main}</div>`;
             }).join("")
           : `<div class="mp-combo-none">无匹配模型</div>`;
         comboList.hidden = false;

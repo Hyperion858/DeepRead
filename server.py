@@ -3200,9 +3200,9 @@ def course_subtitles(cid: str, request: Request):
 def material_subtitles_vtt(mid: str, request: Request):
     """Subtitle track for the material player.
 
-    Prefers the downloaded CC sidecars (English timing, Chinese translation);
-    falls back to the linked course's lesson timeline so an already-generated
-    course still shows captions while the raw material plays.
+    Native track only: the downloaded CC sidecars (English timing, Chinese
+    translation). A material with no sidecars gets no captions at all — the
+    player must not borrow the linked course's lesson timeline.
     """
     user = _user(request)
     if not auth.can_view_material(user, mid):
@@ -3218,21 +3218,7 @@ def material_subtitles_vtt(mid: str, request: Request):
     except Exception:  # noqa: BLE001 — a broken sidecar just means no track
         cues = []
     if not cues:
-        cid = str(mat.get("course_id") or "")
-        lesson = read_json(course_dir(cid) / "lesson.json", {}) if cid else {}
-        for sent in (lesson or {}).get("sentences") or []:
-            start, end = sent.get("start"), sent.get("end")
-            text = str(sent.get("text") or "").strip()
-            if start is None or end is None or not text:
-                continue
-            cues.append({
-                "start": start,
-                "end": end,
-                "text": text,
-                "translation": sent.get("translation") or "",
-            })
-    if not cues:
-        raise HTTPException(404, "没有可用的字幕")
+        raise HTTPException(404, "没有可用的原生字幕")
     return _cues_vtt(cues)
 
 
