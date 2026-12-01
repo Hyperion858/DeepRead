@@ -59,10 +59,10 @@ body {
 .nav-icon { font-size: 1.05em; width: 20px; flex: 0 0 20px; text-align: center; }
 .nav-group { display: flex; flex-direction: column; gap: 3px; }
 .nav-group + .nav-group { margin-top: 9px; }
-/* section labels line up with the item labels (14 padding + 20 icon + 10 gap),
-   not with the icons — otherwise every group heading looks shifted left */
+/* category labels keep their original padding; the menu text alignment comes
+   from the fixed 20px icon box above */
 .nav-group-title {
-  padding: 8px 14px 2px 44px; color: #a2957f; font-size: 10.5px; font-weight: 600;
+  padding: 8px 14px 2px; color: #a2957f; font-size: 10.5px; font-weight: 600;
   letter-spacing: .08em; white-space: nowrap;
 }
 .sidebar-foot { font-size: 10.5px; color: #766c5b; padding: 10px 12px 0; }
