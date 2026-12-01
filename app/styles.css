@@ -927,7 +927,7 @@ video::cue {
    `table-layout: fixed` + the percentage <colgroup> in refreshMaterials()
    make the table obey the container width instead of growing with its
    content, so nothing overflows the wrapper. Shares are 标题 27%, 类型 6%,
-   大小 8%, 添加时间 11%, 平台 7%, 方式 6%, 字幕 7%, 状态 9%, 操作 19%: the
+   大小 8%, 添加时间 11%, 平台 7%, 方式 6%, 字幕 8%, 状态 8%, 操作 19%: the
    title gets the largest share because it holds the row's controls, the
    actions column grew for the Chinese button labels, and the rest stay
    evenly distributed instead of one column absorbing all leftover space.

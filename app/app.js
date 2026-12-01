@@ -433,7 +433,7 @@ async function refreshMaterials() {
     wrap.innerHTML = `<div class="table-scroll"><table class="bk-table mat-table">
       <colgroup>
         <col style="width:27%"><col style="width:6%"><col style="width:8%"><col style="width:11%">
-        <col style="width:7%"><col style="width:6%"><col style="width:7%"><col style="width:9%"><col style="width:19%">
+        <col style="width:7%"><col style="width:6%"><col style="width:8%"><col style="width:8%"><col style="width:19%">
       </colgroup>
       <tr><th>标题</th><th>类型</th><th>大小</th><th>添加时间</th><th>平台</th><th>方式</th><th>字幕</th><th>状态</th><th></th></tr>` +
       list.map((m) => {
