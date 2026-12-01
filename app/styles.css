@@ -923,13 +923,14 @@ video::cue {
 /* horizontal-scroll-safe table wrapper */
 .table-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
 
-/* ---- material list: 8 balanced columns, title gets the largest share -------
+/* ---- material list: 9 balanced columns, title gets the largest share -------
    `table-layout: fixed` + the percentage <colgroup> in refreshMaterials()
    make the table obey the container width instead of growing with its
-   content, so nothing overflows the wrapper. Shares are 标题 33%, 类型 7%,
-   大小 8%, 添加时间 12%, 平台 8%, 方式 7%, 状态 10%, 操作 15%: the title
-   gets the largest share because it holds the row's controls, and the rest
-   stay evenly distributed instead of one column absorbing all leftover space.
+   content, so nothing overflows the wrapper. Shares are 标题 27%, 类型 6%,
+   大小 8%, 添加时间 11%, 平台 7%, 方式 6%, 字幕 7%, 状态 9%, 操作 19%: the
+   title gets the largest share because it holds the row's controls, the
+   actions column grew for the Chinese button labels, and the rest stay
+   evenly distributed instead of one column absorbing all leftover space.
 
    Everything below is scoped to `.mat-table` on purpose — the backups and
    admin-users tables reuse `.bk-table` and must keep auto layout: their wide
@@ -963,6 +964,23 @@ video::cue {
   white-space: normal;
 }
 .bk-table.mat-table .arow button { padding: 3px 6px; font-size: 12px; }
+/* 字幕 column link + the subtitle-text viewer dialog */
+.mat-subs { font-size: 12.5px; white-space: nowrap; }
+.subs-view {
+  margin-top: 10px; max-height: 68vh; overflow-y: auto;
+  border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px;
+  background: var(--panel);
+}
+.subs-line { display: flex; gap: 12px; padding: 6px 0; border-bottom: 1px dashed var(--line); }
+.subs-line:last-child { border-bottom: 0; }
+.subs-ts {
+  flex: 0 0 46px; color: var(--ink-3); font-family: var(--mono, ui-monospace, monospace);
+  font-size: 12px; padding-top: 2px; text-align: right;
+}
+.subs-text { min-width: 0; }
+.subs-en { font-size: 13.5px; line-height: 1.5; color: var(--ink); }
+.subs-zh { font-size: 12.5px; line-height: 1.5; color: var(--ink-3); margin-top: 2px; }
+.subs-empty { color: var(--ink-3); padding: 24px 8px; text-align: center; }
 .bk-table.mat-table .badge { font-size: 11px; padding: 2px 8px; }
 
 /* calibration panel */

@@ -12,6 +12,7 @@ const state = {
   runlogES: null,   // per-course run-log EventSource
   logES: null,      // global log-page EventSource
   user: null,  // logged-in user {id, username, role}
+  materials: [],  // last material list, so the player knows whether captions exist
 };
 
 const isAdmin = () => state.user?.role === "admin";
@@ -421,19 +422,20 @@ async function refreshMaterials() {
   if (wrap.querySelector("input.mat-rename-input")) return;
   try {
     const list = await api("/api/materials");
+    state.materials = list;
     if (!list.length) {
       wrap.innerHTML = `<div class="panel-empty">还没有素材，上传文件或粘贴链接添加</div>`;
       return;
     }
     // .mat-table = fixed layout + these percentage columns (see styles.css) so
-    // all 8 columns fit one screen and the title keeps the largest share.
+    // all 9 columns fit one screen and the title keeps the largest share.
     // Keep every <th> in sync with the <td> order below.
     wrap.innerHTML = `<div class="table-scroll"><table class="bk-table mat-table">
       <colgroup>
-        <col style="width:33%"><col style="width:7%"><col style="width:8%"><col style="width:12%">
-        <col style="width:8%"><col style="width:7%"><col style="width:10%"><col style="width:15%">
+        <col style="width:27%"><col style="width:6%"><col style="width:8%"><col style="width:11%">
+        <col style="width:7%"><col style="width:6%"><col style="width:7%"><col style="width:9%"><col style="width:19%">
       </colgroup>
-      <tr><th>标题</th><th>类型</th><th>大小</th><th>添加时间</th><th>平台</th><th>方式</th><th>状态</th><th></th></tr>` +
+      <tr><th>标题</th><th>类型</th><th>大小</th><th>添加时间</th><th>平台</th><th>方式</th><th>字幕</th><th>状态</th><th></th></tr>` +
       list.map((m) => {
         const impErr = m.status === "error";
         const downloading = m.status === "downloading";
@@ -459,7 +461,6 @@ async function refreshMaterials() {
       <tr data-mid="${esc(m.id)}">
         <td class="mat-title-cell"><div class="trow">
           ${m.course_id ? `<a class="badge ready" style="text-decoration:none;vertical-align:middle;margin-right:8px" href="#/course/${esc(m.course_id)}">已有课程 →</a>` : ""}<span class="mat-title">${esc(m.title)}</span>
-          ${m.subtitle_count ? `<span class="badge ready" style="text-decoration:none;vertical-align:middle" title="已下载 ${m.subtitle_count} 个字幕文件">CC ${m.subtitle_count}</span>` : ""}
           <button class="mat-rename" data-rename="${esc(m.id)}" title="重命名">✎ 改名</button>
           ${m.media_exists ? `<a class="mat-play" data-play="${esc(m.id)}" href="#" title="播放">▶ 播放</a>` : ""}
         </div></td>
@@ -468,14 +469,17 @@ async function refreshMaterials() {
         <td>${fmtCNTime(m.created_at)}</td>
         <td><span class="mat-platform${platform.upload ? " muted" : ""}">${platform.label}</span></td>
         <td>${m.source_url ? `<a href="${esc(m.source_url)}" target="_blank" rel="noopener" style="color:var(--accent)">链接</a>` : "上传"}</td>
+        <td class="mat-sub-cell">${(m.subtitle_count || m.course_id)
+          ? `<a href="#" class="mat-subs" data-viewsubs="${esc(m.id)}" title="查看字幕文本${m.subtitle_count ? `（${m.subtitle_count} 个平台字幕文件）` : "（来自已生成课程）"}">查看字幕${m.subtitle_count ? `（${m.subtitle_count}）` : ""}</a>`
+          : `<span style="color:var(--ink-3)">无</span>`}</td>
         <td>${busy ? '<span class="spinner"></span> ' : ""}<span class="${flagged ? "flag-uncertain" : ""}" title="${esc(statusNote)}">${statusLabel}${statusNote ? " · " + esc(statusNote.slice(0, 60)) : ""}</span></td>
         <td class="mat-act-cell"><div class="arow">
           ${m.course_id && m.media_exists ? `<a class="badge ready" style="text-decoration:none" href="#/course/${esc(m.course_id)}?hl=material">查看课程 →</a>` : ""}
           ${!m.course_id && !busy && m.status !== "error" ? `<button class="primary" data-genc="${esc(m.id)}" ${m.media_exists ? "" : "disabled"}>生成课程</button>` : ""}
           ${courseWorking && m.course_id ? `<button data-cancel-course="${esc(m.course_id)}" title="停止这次生成">取消生成</button>` : ""}
           ${m.status === "error" ? `<button data-reimport="${esc(m.id)}" title="用原链接重新导入">↻ 重试导入</button>` : ""}
-          ${m.source_url && !busy && m.status !== "error" ? `<button data-subs="${esc(m.id)}" title="从平台下载/更新 CC 字幕（需先在导入设置配置 cookies）">⤓ CC</button>` : ""}
-          ${m.media_exists && m.course_id && !courseWorking && m.status !== "error" ? `<button data-regen="${esc(m.course_id)}" title="重新生成课程">↻</button>` : ""}
+          ${m.source_url && !busy && m.status !== "error" ? `<button data-subs="${esc(m.id)}" title="从平台下载${m.subtitle_count ? "最新" : ""}字幕（需先在导入设置配置 cookies）">${m.subtitle_count ? "更新字幕" : "下载字幕"}</button>` : ""}
+          ${m.media_exists && m.course_id && !courseWorking && m.status !== "error" ? `<button data-regen="${esc(m.course_id)}" title="用当前配置重新转写并覆盖这门课程">重新生成</button>` : ""}
           <button class="danger" data-del="${esc(m.id)}">删除</button>
         </div></td>
       </tr>`;
@@ -492,6 +496,9 @@ async function refreshMaterials() {
     });
     wrap.querySelectorAll("[data-play]").forEach((a) => {
       a.onclick = (e) => { e.preventDefault(); openMaterialPlayer(a.dataset.play); };
+    });
+    wrap.querySelectorAll("[data-viewsubs]").forEach((a) => {
+      a.onclick = (e) => { e.preventDefault(); openMaterialSubtitles(a.dataset.viewsubs); };
     });
     wrap.querySelectorAll("[data-regen]").forEach((btn) => {
       btn.onclick = () => {
@@ -1523,7 +1530,7 @@ function drawCoursePage() {
       const flags = [];
       if (s.edited) flags.push(`<span class="s-flags flag-embedded" title="已手动修正">✎ 已修正</span>`);
       if (s.uncertain) flags.push(`<span class="s-flags flag-uncertain" title="字幕轨与转写不一致，建议对照原声确认">⚠ 不确定</span>`);
-      if (s.source === "subtitle" && !s.uncertain) flags.push(`<span class="s-flags flag-embedded" title="取自下载的 CC 字幕">CC 字幕</span>`);
+      if (s.source === "subtitle" && !s.uncertain) flags.push(`<span class="s-flags flag-embedded" title="取自平台下载的字幕轨">平台字幕</span>`);
       if (s.source === "embedded" && !s.uncertain) flags.push(`<span class="s-flags flag-embedded" title="取自内嵌字幕轨">内嵌字幕</span>`);
       if (s.source === "OCR" && !s.uncertain) flags.push(`<span class="s-flags flag-embedded" title="取自画面 OCR 字幕">OCR 字幕</span>`);
       if (s.source === "arbitrated" && !s.uncertain) flags.push(`<span class="s-flags flag-embedded" title="字幕与转写由模型仲裁合并">已仲裁</span>`);
@@ -2039,13 +2046,20 @@ function openShareDialog(cid, title) {
 /* ---------------- material video player dialog ---------------- */
 function openMaterialPlayer(mid) {
   document.querySelectorAll(".cal-overlay").forEach((el) => el.remove());
+  // captions exist when CC sidecars were downloaded, or when the linked course
+  // already has a lesson timeline to borrow (see /api/materials/{mid}/subtitles.vtt)
+  const mat = (state.materials || []).find((x) => x.id === mid) || {};
+  const hasSubs = Boolean(mat.subtitle_count) || Boolean(mat.course_id);
+  const subSrc = `/api/materials/${encodeURIComponent(mid)}/subtitles.vtt`;
   const overlay = document.createElement("div");
   overlay.className = "cal-overlay";
   overlay.innerHTML = `
     <div class="cal-panel" style="width:min(720px,96%);padding:14px">
       <div class="cal-head"><b>播放素材</b><button class="cal-close" aria-label="关闭">✕</button></div>
       <video class="mat-player" src="/media/${encodeURIComponent(mid)}/material"
-             controls autoplay style="width:100%;max-height:70vh;border-radius:8px;background:#000;margin-top:10px"></video>
+             controls autoplay style="width:100%;max-height:70vh;border-radius:8px;background:#000;margin-top:10px">
+        ${hasSubs ? `<track kind="subtitles" srclang="en" label="双语字幕" src="${subSrc}" default>` : ""}
+      </video>
     </div>`;
   const video = overlay.querySelector("video");
   const closePlayer = () => { video.pause(); video.src = ""; overlay.remove(); };
@@ -2058,6 +2072,70 @@ function openMaterialPlayer(mid) {
   document.body.appendChild(overlay);
   wireDialog(overlay, "播放素材");
   overlay.querySelector(".cal-close").focus();
+}
+
+/* ---------------- material subtitle text viewer ---------------- */
+function vttSeconds(ts) {
+  const parts = String(ts || "0").split(":").map(Number);
+  if (parts.some((n) => !isFinite(n))) return 0;
+  return parts.reduce((acc, n) => acc * 60 + n, 0);
+}
+
+/** Parse the bilingual VTT into {start, lines[]} cues. */
+function parseVtt(text) {
+  const cues = [];
+  for (const block of String(text || "").replace(/\r/g, "").split(/\n{2,}/)) {
+    const lines = block.split("\n").filter((l) => l.trim());
+    const at = lines.findIndex((l) => l.includes("-->"));
+    if (at < 0) continue;
+    const [a, b] = lines[at].split("-->").map((s) => s.trim().split(/\s+/)[0]);
+    cues.push({ start: vttSeconds(a), end: vttSeconds(b), lines: lines.slice(at + 1) });
+  }
+  return cues;
+}
+
+async function openMaterialSubtitles(mid) {
+  const mat = (state.materials || []).find((x) => x.id === mid) || {};
+  document.querySelectorAll(".cal-overlay").forEach((el) => el.remove());
+  const overlay = document.createElement("div");
+  overlay.className = "cal-overlay";
+  overlay.innerHTML = `
+    <div class="cal-panel" style="width:min(760px,96%);padding:14px">
+      <div class="cal-head"><b>字幕 · ${esc(mat.title || "")}</b><button class="cal-close" aria-label="关闭">✕</button></div>
+      <div class="subs-view"><div class="subs-empty"><span class="spinner"></span> 加载字幕…</div></div>
+    </div>`;
+  const close = () => overlay.remove();
+  overlay.addEventListener("click", (e) => {
+    if (e.target === overlay || e.target.closest(".cal-close")) close();
+  });
+  overlay.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.preventDefault(); close(); }
+  });
+  document.body.appendChild(overlay);
+  wireDialog(overlay, "查看字幕");
+  overlay.querySelector(".cal-close").focus();
+
+  const box = overlay.querySelector(".subs-view");
+  try {
+    const resp = await fetch(`/api/materials/${encodeURIComponent(mid)}/subtitles.vtt`);
+    if (!resp.ok) {
+      let detail = "没有可用的字幕";
+      try { detail = (await resp.json()).detail || detail; } catch (_) { /* not json */ }
+      throw new Error(detail);
+    }
+    const cues = parseVtt(await resp.text());
+    if (!cues.length) throw new Error("没有可用的字幕");
+    box.innerHTML = cues.map((c) => {
+      const en = c.lines[0] || "";
+      const tr = c.lines.slice(1).join(" ");
+      return `<div class="subs-line">
+        <span class="subs-ts" title="${fmtTime(c.start)} – ${fmtTime(c.end)}">${fmtTime(c.start)}</span>
+        <div class="subs-text"><div class="subs-en">${esc(en)}</div>${tr ? `<div class="subs-zh">${esc(tr)}</div>` : ""}</div>
+      </div>`;
+    }).join("");
+  } catch (err) {
+    box.innerHTML = `<div class="subs-empty">${esc(err.message || "加载字幕失败")}</div>`;
+  }
 }
 
 /* ================= Settings (model config) ================= */
@@ -2343,7 +2421,7 @@ function renderSettings() {
     const modelRows = pool.length ? pool.map((m) => {
       const bad = healthFor(pid, m);
       const cap = capFor(m);
-      const chip = cap && cap.kind !== "chat"
+      const chip = cap
         ? `<span class="cap-chip cap-${esc(cap.kind)}">${esc(cap.label)}</span>` : "";
       return `
         <div class="mp-item ${bad ? "bad" : ""}" data-model="${esc(m)}">
@@ -2389,7 +2467,7 @@ function renderSettings() {
     const tcEngineRows = engPool.length ? engPool.map((code, i) => `
       <div class="mp-item" data-eng="${esc(code)}">
         <span class="mp-idx">${i + 1}</span>
-        <span class="mp-name" title="${esc(code)}">${esc(tcEngineLabel(code))}</span>
+        <span class="mp-name" title="${esc(code)}">${esc(tcEngineLabel(code))}</span><span class="cap-chip cap-asr">语音识别</span>
         <button class="mp-up" data-eng-up="${i}" title="上移" ${i === 0 ? "disabled" : ""}>▲</button>
         <button class="mp-del" data-eng-del="${i}" title="移除">✕</button>
       </div>`).join("")
@@ -2633,7 +2711,7 @@ function renderSettings() {
         ? matches.map((m) => {
             const already = pool.includes(m);
             const cap = capFor(m);
-            const chip = cap && cap.kind !== "chat"
+            const chip = cap
               ? `<span class="cap-chip cap-${esc(cap.kind)}">${esc(cap.label)}</span>` : "";
             return already
               ? `<div class="mp-combo-item picked">${esc(m)}${chip}<span class="mp-combo-tag">已添加</span></div>`
@@ -3121,7 +3199,7 @@ function renderTranscribeSettings() {
   /** Capability chip, same markup the model page uses. */
   function capChip(model) {
     const cap = capOf(model);
-    if (!cap || cap.kind === "chat") return "";
+    if (!cap) return "";
     return `<span class="cap-chip cap-${esc(cap.kind)}">${esc(cap.label)}</span>`;
   }
 
@@ -3489,8 +3567,8 @@ function renderImportSettings() {
             cookies.txt。B站 CC 字幕必须有 <code>SESSDATA</code>，否则平台不会返回字幕列表。</p>
           <p><b>抖音：</b>登录 douyin.com 后导出 cookies（含 <code>sessionid</code>）。公开视频不配置也能下载，
             配置后风控失败更少。</p>
-          <p><b>接入流程：</b>保存 cookies → 到素材库对链接素材点「⤓ CC」单独下载字幕
-            → 再点「↻」重新生成课程。生成时字幕会优先于画面 OCR，并自动带上官方中文翻译。</p>
+          <p><b>接入流程：</b>保存 cookies → 到素材库对链接素材点「下载字幕」单独下载字幕
+            → 再点「重新生成课程」。生成时字幕会优先于画面 OCR，并自动带上官方中文翻译。</p>
           <p class="cal-hint">安全提示：Cookie 等同于登录态，请只在自己的服务器使用，不要粘贴到公共环境。</p>
         </div>
       </div>

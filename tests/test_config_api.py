@@ -350,3 +350,21 @@ def test_fetching_models_only_updates_the_catalog(app_api, monkeypatch):
     cfg = server.load_config()
     assert cfg["model_catalog"]["op1"] == ["c"]
     assert cfg["global_models"]["op1"] == ["hand-picked"]
+
+
+def test_persisted_catalog_models_get_capability_tags(app_api):
+    """GET /api/config labels every model the UI may display.
+
+    The model dropdown survives a reload from `model_catalog`, so those ids
+    need capability tags too — not just the user's selected pool — otherwise
+    the chips vanish until the provider is fetched again.
+    """
+    client, _ = app_api
+    resp = client.put("/api/config", json={
+        "model_catalog": {"op1": ["qwen-plus", "wan2.1-t2v", "FunAudioLLM/SenseVoiceSmall"]},
+    })
+    assert resp.status_code == 200, resp.text
+    caps = client.get("/api/config").json()["model_caps"]
+    assert caps["qwen-plus"]["label"] == "对话"
+    assert caps["wan2.1-t2v"]["label"] == "视频生成"
+    assert caps["FunAudioLLM/SenseVoiceSmall"]["label"] == "语音识别"

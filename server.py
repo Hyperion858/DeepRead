@@ -756,6 +756,10 @@ def _masked_config(cfg: dict[str, Any]) -> dict[str, Any]:
         known.update(m for m in (cfg.get(k) or []) if m)
     for ms in (cfg.get("global_models") or {}).values():
         known.update(m for m in (ms or []) if m)
+    # persisted browse-only catalogs too: the model page labels them after a
+    # reload without asking the provider again
+    for ms in (cfg.get("model_catalog") or {}).values():
+        known.update(m for m in (ms or []) if m)
     out["model_caps"] = classify_many(sorted(known))
     # models that recently failed real calls, so the UI can flag them
     out["model_health"] = health_mod.snapshot()
@@ -3158,6 +3162,19 @@ def _vtt_ts(sec: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
 
 
+def _cues_vtt(cues: list[dict[str, Any]]) -> Response:
+    lines = ["WEBVTT", ""]
+    for cue in cues:
+        text = str(cue.get("text") or "").strip()
+        tr = str(cue.get("translation") or "").strip()
+        if not text:
+            continue
+        lines.append(f"{_vtt_ts(cue['start'])} --> {_vtt_ts(cue['end'])}")
+        lines.append(text + (f"\n{tr}" if tr else ""))
+        lines.append("")
+    return Response("\n".join(lines), media_type="text/vtt")
+
+
 @app.get("/api/courses/{cid}/subtitles.vtt")
 def course_subtitles(cid: str, request: Request):
     """Bilingual VTT built from the downloaded CC tracks for the player."""
@@ -3176,16 +3193,47 @@ def course_subtitles(cid: str, request: Request):
     cues = display_cues(media)
     if not cues:
         raise HTTPException(404, "没有可用的字幕")
-    lines = ["WEBVTT", ""]
-    for cue in cues:
-        text = str(cue.get("text") or "").strip()
-        tr = str(cue.get("translation") or "").strip()
-        if not text:
-            continue
-        lines.append(f"{_vtt_ts(cue['start'])} --> {_vtt_ts(cue['end'])}")
-        lines.append(text + (f"\n{tr}" if tr else ""))
-        lines.append("")
-    return Response("\n".join(lines), media_type="text/vtt")
+    return _cues_vtt(cues)
+
+
+@app.get("/api/materials/{mid}/subtitles.vtt")
+def material_subtitles_vtt(mid: str, request: Request):
+    """Subtitle track for the material player.
+
+    Prefers the downloaded CC sidecars (English timing, Chinese translation);
+    falls back to the linked course's lesson timeline so an already-generated
+    course still shows captions while the raw material plays.
+    """
+    user = _user(request)
+    if not auth.can_view_material(user, mid):
+        raise HTTPException(403, "无权访问该素材")
+    mat = read_json(material_dir(mid) / "material.json", {}) or {}
+    if not mat:
+        raise HTTPException(404, "素材不存在")
+    media = find_media_file(mat)
+    if media is None:
+        raise HTTPException(404, "素材文件不存在")
+    try:
+        cues = display_cues(media)
+    except Exception:  # noqa: BLE001 — a broken sidecar just means no track
+        cues = []
+    if not cues:
+        cid = str(mat.get("course_id") or "")
+        lesson = read_json(course_dir(cid) / "lesson.json", {}) if cid else {}
+        for sent in (lesson or {}).get("sentences") or []:
+            start, end = sent.get("start"), sent.get("end")
+            text = str(sent.get("text") or "").strip()
+            if start is None or end is None or not text:
+                continue
+            cues.append({
+                "start": start,
+                "end": end,
+                "text": text,
+                "translation": sent.get("translation") or "",
+            })
+    if not cues:
+        raise HTTPException(404, "没有可用的字幕")
+    return _cues_vtt(cues)
 
 
 @app.delete("/api/courses/{cid}")
