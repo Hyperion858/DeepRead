@@ -56,11 +56,13 @@ body {
 }
 .nav-item:hover { background: #efe8d8; color: #1f2933; }
 .nav-item.active { background: var(--accent); color: #fffdf8; box-shadow: 0 2px 10px rgba(15, 118, 110, .26); }
-.nav-icon { font-size: 1.05em; }
+.nav-icon { font-size: 1.05em; width: 20px; flex: 0 0 20px; text-align: center; }
 .nav-group { display: flex; flex-direction: column; gap: 3px; }
 .nav-group + .nav-group { margin-top: 9px; }
+/* section labels line up with the item labels (14 padding + 20 icon + 10 gap),
+   not with the icons — otherwise every group heading looks shifted left */
 .nav-group-title {
-  padding: 8px 14px 2px; color: #a2957f; font-size: 10.5px; font-weight: 600;
+  padding: 8px 14px 2px 44px; color: #a2957f; font-size: 10.5px; font-weight: 600;
   letter-spacing: .08em; white-space: nowrap;
 }
 .sidebar-foot { font-size: 10.5px; color: #766c5b; padding: 10px 12px 0; }
